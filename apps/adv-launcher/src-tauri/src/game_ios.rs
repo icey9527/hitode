@@ -381,8 +381,19 @@ fn hold_landscape(view: &UIView, landscape: bool) {
         let Some(scene) = scene.as_ref() else {
             return;
         };
-        let preferences: Allocated<AnyObject> =
-            msg_send![class!(UIWindowSceneGeometryPreferencesIOS), alloc];
+        // UIWindowSceneGeometryPreferencesIOS is iOS 16+; iOS 15 relies on the
+        // controller orientation setters above.
+        let Some(prefs_class) = objc2::runtime::AnyClass::get(c"UIWindowSceneGeometryPreferencesIOS") else {
+            return;
+        };
+        let responds: bool = msg_send![
+            scene,
+            respondsToSelector: objc2::sel!(requestGeometryUpdateWithPreferences:errorHandler:)
+        ];
+        if !responds {
+            return;
+        }
+        let preferences: Allocated<AnyObject> = msg_send![prefs_class, alloc];
         let preferences: Retained<AnyObject> =
             msg_send![preferences, initWithInterfaceOrientations: mask];
         let _: () = msg_send![

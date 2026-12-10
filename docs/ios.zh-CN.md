@@ -4,16 +4,16 @@
 
 ## 支持的设备
 
-最低系统版本为 iOS / iPadOS 16.2，芯片要求 A12 或更新。
+最低系统版本为 iOS / iPadOS 15.5，芯片要求 A12 或更新。
 
-## iOS / iPadOS 16.2 至 17.3.1
+## iOS / iPadOS 15.5 至 17.3.1
 
 这一段系统需要从外部工具启用 JIT。设置页的「JIT 加速」显示「已启用」后，再启动游戏。
 
 | 系统 | 开启 JIT |
 |---|---|
-| 16.2–16.6.1、16.7 RC（20H18）、17.0 | 已装 [TrollStore 2.0.12 或更新版本](https://github.com/opa334/TrollStore/releases/tag/2.0.12) 的设备：导入 Hitode 的 TrollStore 包，在 TrollStore 的应用列表中点按 Hitode，选择 **Open with JIT**。每次彻底退出 Hitode 后都要这样启动。 |
-| 16.x 其余版本 | 用开发签名安装，按 [SideStore JIT 指南](https://docs.sidestore.io/docs/advanced/jit/) 配对后，在 SideStore 里选择 **Enable JIT**。 |
+| 15.5–16.6.1、16.7 RC（20H18）、17.0 | 已装 [TrollStore 2.0.12 或更新版本](https://github.com/opa334/TrollStore/releases/tag/2.0.12) 的设备：导入 Hitode 的 TrollStore 包，在 TrollStore 的应用列表中点按 Hitode，选择 **Open with JIT**。每次彻底退出 Hitode 后都要这样启动。 |
+| 15.x / 16.x 其余版本 | 用开发签名安装，按 [SideStore JIT 指南](https://docs.sidestore.io/docs/advanced/jit/) 配对后，在 SideStore 里选择 **Enable JIT**。 |
 | 17.0.1–17.3.1 | 用开发签名安装，由电脑上的 [SideJITServer](https://github.com/nythepegasus/SideJITServer) 启用 JIT。也可以通过 [LiveContainer](https://livecontainer.github.io/docs/guides/jit-support/) 调用该服务。 |
 
 如果[发布页](https://github.com/hitode-project/hitode/releases/latest)提供 `Hitode-<版本号>-ios-trollstore.ipa`，下载这个包。也可以按[构建文档](building.md#ios-launcher)在本地构建。该路径无需给 Hitode 导入配对文件，也无需 LocalDevVPN。

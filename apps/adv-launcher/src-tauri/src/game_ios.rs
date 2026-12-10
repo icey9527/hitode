@@ -368,7 +368,17 @@ fn hold_landscape(view: &UIView, landscape: bool) {
             return;
         };
         let _: () = msg_send![controller, setSupportedInterfaceOrientations: mask];
-        let _: () = msg_send![controller, setNeedsUpdateOfSupportedInterfaceOrientations];
+        // setNeedsUpdateOfSupportedInterfaceOrientations is iOS 16+; on
+        // iOS 15 ask for rotation with the older class method it replaced.
+        let can_update: bool = msg_send![
+            controller,
+            respondsToSelector: objc2::sel!(setNeedsUpdateOfSupportedInterfaceOrientations)
+        ];
+        if can_update {
+            let _: () = msg_send![controller, setNeedsUpdateOfSupportedInterfaceOrientations];
+        } else {
+            let _: () = msg_send![class!(UIViewController), attemptRotationToDeviceOrientation];
+        }
         // tao's setters request the appearance updates themselves.
         let _: () = msg_send![controller, setPrefersStatusBarHidden: landscape];
         // Auto-hiding makes every touch reveal the indicator and suppresses

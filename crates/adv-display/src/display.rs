@@ -169,7 +169,12 @@ struct Timing {
 struct Pipelines {
     ingest: RenderPipeline,
     output: RenderPipeline,
-    software: RenderPipeline,
+    /// Built on first use: its fragment shader (`fs_software`) crashes the
+    /// in-process Metal compiler on iOS 15.6, so compiling it eagerly at
+    /// startup kills the app before the game renders anything.
+    software: Option<RenderPipeline>,
+    /// The format this set was built for; the lazy software pipeline reuses it.
+    format: Format,
     video: RenderPipeline,
     software_video: RenderPipeline,
     sampler: Sampler,
@@ -209,7 +214,6 @@ impl Pipelines {
         let software_video = video::software_resources_with_cache(device, format, cache)?.0;
         let ingest = ingest::pipeline_with_cache(device, format, cache)?;
         let output = output::pipeline_with_cache(device, format, false, cache)?;
-        let software = output::pipeline_with_cache(device, format, true, cache)?;
         #[cfg(target_os = "android")]
         if device
             .caps()
@@ -244,10 +248,26 @@ impl Pipelines {
             software_video,
             ingest,
             output,
-            software,
+            software: None,
+            format,
             video,
             sampler,
         })
+    }
+
+    /// Build the software output pipeline on first use. Its fragment shader
+    /// (`fs_software`, `output.wgsl`) crashes the in-process Metal compiler
+    /// on iOS 15.6, so it must not be compiled at startup: most games render
+    /// on the GPU and never touch this pipeline.
+    fn software_pipeline(
+        &mut self,
+        device: &Device,
+        cache: Option<&PipelineCache>,
+    ) -> adv_gpu::Result<&RenderPipeline> {
+        if self.software.is_none() {
+            self.software = Some(output::pipeline_with_cache(device, self.format, true, cache)?);
+        }
+        Ok(self.software.as_ref().unwrap())
     }
 }
 /// A model build: its choice, canvas and precision, the result once sent, then
@@ -1152,12 +1172,12 @@ impl Display {
         let format = target.desc().format;
         let software = matches!(base, Base::Software { .. });
         if !software || videos.is_empty() {
-            let pipelines = match &self.upscaled {
-                Some(u) if format != adv_gpu::present::COLOR_FORMAT => &u.pipelines,
-                _ => &self.pipelines,
+            let pipelines = match &mut self.upscaled {
+                Some(u) if format != adv_gpu::present::COLOR_FORMAT => &mut u.pipelines,
+                _ => &mut self.pipelines,
             };
             let pipeline = if software {
-                &pipelines.software
+                pipelines.software_pipeline(&self.device, self.pipeline_cache.as_deref())?
             } else {
                 &pipelines.output
             };
@@ -1867,7 +1887,10 @@ impl Display {
                             _ => unreachable!(),
                         };
                         let pipeline = if matches!(source, output::Source::Software(_)) {
-                            &self.pipelines.software
+                            self.pipelines.software_pipeline(
+                                &self.device,
+                                self.pipeline_cache.as_deref(),
+                            )?
                         } else {
                             &self.pipelines.output
                         };

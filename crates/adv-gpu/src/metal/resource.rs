@@ -576,8 +576,15 @@ impl Buffer {
         if self.desc().memory == Memory::Device {
             return None;
         }
+        // Metal may return NULL from contents() when the buffer has no CPU
+        // mapping (observed on iOS 15.6). Wrapping a null pointer in NonNull
+        // is undefined behaviour and made callers write to address 0x0.
+        let ptr = self.0.raw.contents();
+        if ptr.as_ptr().is_null() {
+            return None;
+        }
         Some(NonNull::slice_from_raw_parts(
-            self.0.raw.contents().cast(),
+            ptr.cast(),
             self.desc().size as usize,
         ))
     }

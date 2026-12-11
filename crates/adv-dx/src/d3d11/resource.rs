@@ -650,7 +650,16 @@ pub fn upload(gpu: &Gpu, bytes: &[u8], usage: BufferUsage, size: u64) -> Result<
         memory: Memory::Upload,
         label: "D3D11 captured data",
     })?;
-    let mapping = buffer.mapped().unwrap();
+    // Temporary diagnostic for the iOS 15.6 null-mapping investigation: if
+    // Metal returns NULL for the upload buffer's CPU mapping, fail here with
+    // an error instead of writing to address 0x0. Remove the log line before
+    // submitting upstream.
+    let Some(mapping) = buffer.mapped() else {
+        log::error!(
+            "upload(): D3D11 captured-data buffer has no CPU mapping (Metal contents() returned NULL, size {size})"
+        );
+        return Err(Error::InvalidArgument);
+    };
     let dst = mapping.cast::<u8>().as_ptr();
     let copy_len = bytes.len().min(size as usize);
     let tail = (size as usize).saturating_sub(copy_len);

@@ -459,6 +459,8 @@ impl Producer {
             self.small = Some((span, offset + len64));
             (span, offset)
         };
+        // TEMP-DIAG: remove before upstream
+        log::error!("MARKER producer-bytes: span={} offset={} len={}", span, offset, len64);
         let bytes = self.chunk.spans[usize::from(span)].bytes();
         write(&mut bytes[offset as usize..(offset + len64) as usize]);
         #[cfg(feature = "graphics-counters")]

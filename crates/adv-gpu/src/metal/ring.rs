@@ -48,6 +48,16 @@ impl Device {
                 },
             label: "upload ring",
         })?;
+        // Metal may return NULL from contents() on iOS 15.6 even when the
+        // buffer object itself was created successfully (same trap as
+        // Buffer::mapped()). A ring without a CPU mapping is unusable: the
+        // first Span::bytes() write would segfault at address 0x0. Fail fast
+        // instead of crashing.
+        // TEMP-DIAG: the eprintln is temporary; remove before upstream.
+        if buffer.mapped().is_none() {
+            eprintln!("DIAG ring buffer has no CPU mapping (Metal contents() returned NULL)");
+            return Err(Error::OutOfMemory);
+        }
         let state = Arc::new(Mutex::new(State {
             capacity: size,
             head: 0,

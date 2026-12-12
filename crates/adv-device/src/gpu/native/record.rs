@@ -45,6 +45,8 @@ impl Recording {
             },
             alpha: gpu::AlphaMode::Stored,
         };
+        // TEMP-DIAG: remove before upstream
+        log::error!("MARKER gpu-recording-new: before first ring bytes()");
         let bytes = stream
             .bytes(4, 4, |bytes| bytes.fill(255))
             .map_err(gpu_error)?;

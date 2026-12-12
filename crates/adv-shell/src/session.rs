@@ -320,6 +320,8 @@ impl Session {
             ui.display(display);
             #[cfg(target_os = "macos")]
             ui.install_sinks(&mut projection.borrow_mut());
+            // TEMP-DIAG: remove before upstream
+            log::error!("MARKER create-display-done");
         }
         #[cfg(target_os = "macos")]
         {

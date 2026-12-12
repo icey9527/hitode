@@ -597,6 +597,8 @@ pub(super) fn run_execution(
         })
         .transpose()
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    // TEMP-DIAG: remove before upstream
+    log::error!("MARKER gpu-start-done");
     let pacer = super::frame_pacer::HostPacer {
         vsync: worker.vsync.take(),
         cadence_origin: worker.cadence_origin.take(),
@@ -1177,6 +1179,8 @@ fn drive(
         ..Default::default()
     };
     let result = (|| -> Result<(), String> {
+        // TEMP-DIAG: remove before upstream
+        log::error!("MARKER drive-loop-enter");
         'run: loop {
             wake.clear_frontend();
             if worker.as_ref().is_some_and(frontend::Worker::stopped) {

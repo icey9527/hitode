@@ -857,6 +857,8 @@ impl Session {
             (&ntdll, &apisets),
             &audio,
         )?;
+        // TEMP-DIAG: remove before upstream
+        log::error!("MARKER wineboot-done");
 
         let mut fonts = host.fonts.prepare(&config, &drive, options)?;
         let config = process_config;
@@ -910,6 +912,8 @@ impl Session {
             Box::new(shared.clone()),
         )
         .map_err(|e| e.to_string())?;
+        // TEMP-DIAG: remove before upstream
+        log::error!("MARKER process-start-done");
         let mut regional = locale::RegionalState::new(config.locale);
         let configured = fonts
             .install(&mut machine)

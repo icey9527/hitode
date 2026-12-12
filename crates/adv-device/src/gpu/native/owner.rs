@@ -182,6 +182,9 @@ pub(super) fn run(
     presenter: Box<dyn Presenter>,
     worker: Option<Arc<super::record::WorkerShared>>,
 ) -> adv_gpu::Result<()> {
+    // TEMP-DIAG
+    adv_gpu::diag_marker("W3 gpu-owner-entry");
+    log::error!("MARKER W3 gpu-owner-entry");
     let _exit = OwnerExit(worker.clone());
     high_priority()?;
     let mut state = State::new_with_worker(queue, presenter, commands.waker(), worker);

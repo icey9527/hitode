@@ -238,3 +238,23 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+// TEMP-DIAG: crash-localisation markers; remove before upstream.
+pub fn diag_marker(name: &str) {
+    use std::io::Write;
+    let line = format!("MARKER {name} thread={:?}\n", std::thread::current().id());
+    eprint!("{line}");
+    let mut dirs = vec![std::env::temp_dir()];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        dirs.push(home.join("Documents"));
+        dirs.push(home.join("Library"));
+    }
+    for dir in dirs {
+        let path = dir.join("hitode-markers.txt");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.sync_all();
+        }
+    }
+}

@@ -605,6 +605,9 @@ pub async fn start_game(
         })?;
         if !script {
             set_game_mode(true);
+            // TEMP-DIAG
+            adv_gpu::diag_marker("S9 set-game-mode-done");
+            log::error!("MARKER S9 set-game-mode-done");
         }
         Ok(())
     })

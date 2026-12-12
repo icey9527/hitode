@@ -576,6 +576,9 @@ pub(super) fn run_execution(
     keys: Arc<KeyState>,
     background: adv_sync::background::Sender,
 ) -> Result<Finished, RunError> {
+    // TEMP-DIAG
+    adv_gpu::diag_marker("W0 run-execution-entry");
+    log::error!("MARKER W0 run-execution-entry");
     let started = Instant::now();
     super::panic_report::watch(options, true);
     let debug_display = super::debug::requested(options.debug)
@@ -593,12 +596,16 @@ pub(super) fn run_execution(
             if display_timings_requested(options) {
                 startup.set_timings(true);
             }
+            // TEMP-DIAG
+            adv_gpu::diag_marker("W1 before-gpu-start");
+            log::error!("MARKER W1 before-gpu-start");
             startup.start()
         })
         .transpose()
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     // TEMP-DIAG: remove before upstream
-    log::error!("MARKER gpu-start-done");
+    adv_gpu::diag_marker("M3 gpu-start-done");
+    log::error!("MARKER M3 gpu-start-done");
     let pacer = super::frame_pacer::HostPacer {
         vsync: worker.vsync.take(),
         cadence_origin: worker.cadence_origin.take(),

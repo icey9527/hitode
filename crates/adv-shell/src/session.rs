@@ -265,6 +265,9 @@ impl Session {
         #[cfg(target_os = "macos")] projection: Rc<RefCell<Projection>>,
         #[cfg(target_os = "android")] android_surface: Option<(OwnedNativeWindow, (u32, u32))>,
     ) -> Result<Self, String> {
+        // TEMP-DIAG
+        adv_gpu::diag_marker("S0 session-start-entry");
+        log::error!("MARKER S0 session-start-entry");
         let wake = WakeEvent::new().map_err(|e| e.to_string())?;
         let keys = Arc::new(KeyState::default());
         let mut background = adv_sync::background::Builder::new(wake.clone())
@@ -307,6 +310,9 @@ impl Session {
         let damage_hud;
         #[cfg(not(target_os = "android"))]
         {
+            // TEMP-DIAG
+            adv_gpu::diag_marker("S1 before-create-display");
+            log::error!("MARKER S1 before-create-display");
             let (startup, display) = view.create_display(
                 options.gpu_software,
                 ui.wake(),
@@ -321,7 +327,8 @@ impl Session {
             #[cfg(target_os = "macos")]
             ui.install_sinks(&mut projection.borrow_mut());
             // TEMP-DIAG: remove before upstream
-            log::error!("MARKER create-display-done");
+            adv_gpu::diag_marker("S5 create-display-done");
+            log::error!("MARKER S5 create-display-done");
         }
         #[cfg(target_os = "macos")]
         {
@@ -336,6 +343,9 @@ impl Session {
             }
         }
         let service = background.start().map_err(|e| e.to_string())?;
+        // TEMP-DIAG
+        adv_gpu::diag_marker("S6 background-started");
+        log::error!("MARKER S6 background-started");
         let completion_wake = ui.wake();
         view.watch(completion_wake.clone());
         let (mut tx, rx) = spsc::channel(1);
@@ -426,6 +436,9 @@ impl Session {
                     .map_err(|e| e.to_string())?,
             ),
         };
+        // TEMP-DIAG
+        adv_gpu::diag_marker("S7 execution-submitted");
+        log::error!("MARKER S7 execution-submitted");
         let driver = Rc::new(Driver {
             options,
             #[cfg(mobile)]
@@ -457,6 +470,9 @@ impl Session {
         #[cfg(target_os = "ios")]
         {
             *driver.main_loop.borrow_mut() = Some(platform::MainLoop::new(&driver)?);
+            // TEMP-DIAG
+            adv_gpu::diag_marker("S8 main-loop-created");
+            log::error!("MARKER S8 main-loop-created");
             driver.view.bind_keys(view_keys);
             Ok(Self { driver })
         }

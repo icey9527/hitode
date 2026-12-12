@@ -387,11 +387,15 @@ impl Display {
         pipeline_cache: Option<Arc<PipelineCache>>,
     ) -> adv_gpu::Result<Self> {
         let ring = device.ring(4 << 20)?;
+        // TEMP-DIAG
+        adv_gpu::diag_marker("S2 ring-done-before-pipelines");
         let pipelines = Pipelines::new(
             &device,
             adv_gpu::present::COLOR_FORMAT,
             pipeline_cache.as_deref(),
         )?;
+        // TEMP-DIAG
+        adv_gpu::diag_marker("S3 pipelines-done-before-configure");
         let mut this = Self {
             caps: compositor.caps(),
             compositor: Some(compositor),
@@ -437,6 +441,8 @@ impl Display {
             invalid: true,
         };
         this.configure();
+        // TEMP-DIAG
+        adv_gpu::diag_marker("S4 configure-done");
         Ok(this)
     }
     /// Enable or disable per-pass GPU timestamp queries outside damage-overlay mode.

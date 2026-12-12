@@ -794,6 +794,9 @@ fn worker_loop(
     shared: Arc<WorkerShared>,
     owner_waker: Option<super::stream::Waker>,
 ) {
+    // TEMP-DIAG
+    adv_gpu::diag_marker("W2 gfx-worker-entry");
+    log::error!("MARKER W2 gfx-worker-entry");
     let _exit = WorkerExit(shared.clone());
     let mut state = WorkerState {
         device,

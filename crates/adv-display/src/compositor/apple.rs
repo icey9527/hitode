@@ -133,9 +133,13 @@ impl Compositor for LayerCompositor {
     fn set_scale(&mut self, scale: f64) {
         self.shared.lock().unwrap().scale = scale;
         let (tree, shared) = (Arc::clone(&self.tree), self.shared.clone());
+        // TEMP-DIAG
+        adv_gpu::diag_marker("C1a set-scale-before-notify");
         self.notifier.on_complete(
             self.last,
             Box::new(move || {
+                // TEMP-DIAG
+                adv_gpu::diag_marker("C1b set-scale-closure-ran");
                 let mtm = MainThreadMarker::new().unwrap();
                 let scale = shared.lock().unwrap().scale;
                 CATransaction::begin();
@@ -147,6 +151,8 @@ impl Compositor for LayerCompositor {
                 CATransaction::commit();
             }),
         );
+        // TEMP-DIAG
+        adv_gpu::diag_marker("C1c set-scale-after-notify");
     }
     fn detach(&mut self) -> Option<Fence> {
         let (send, done) = std::sync::mpsc::sync_channel(1);

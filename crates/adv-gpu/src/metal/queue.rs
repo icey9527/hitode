@@ -388,7 +388,23 @@ unsafe impl Send for MainNotifier {}
 unsafe impl Sync for MainNotifier {}
 impl MainNotifier {
     pub(crate) fn on_complete(&self, token: Token, callback: Box<dyn FnOnce() + Send>) {
+        // Registering a listener for a value the event has already reached
+        // segfaults inside Metal on iOS 15.6 (first set_scale at startup,
+        // token 0 with signaledValue 0). Nothing is in flight for such a
+        // token, so deliver the callback on the main queue directly.
+        // TEMP-DIAG markers: remove before upstream.
+        crate::diag_marker(&format!(
+            "N1 main-notifier token={} signaled={}",
+            token.0,
+            self.event.signaledValue()
+        ));
+        if self.event.signaledValue() >= token.0 {
+            dispatch2::DispatchQueue::main().exec_async(move || callback());
+            crate::diag_marker("N2 main-notifier dispatched");
+            return;
+        }
         notify(&self.event, &self.listener, token, callback);
+        crate::diag_marker("N3 main-notifier registered");
     }
 }
 

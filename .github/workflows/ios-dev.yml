@@ -1,0 +1,91 @@
+# Fork-only fast iOS trial build for the `dev` branch. Not meant for upstream:
+# it caches Cargo and FFmpeg output and uses a lighter release profile than
+# release.yml, so it is quick but not bit-for-bit what a release ships.
+name: iOS dev build
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  # Thin LTO with parallel codegen: much faster than release.yml's fat LTO.
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  RUST_TOOLCHAIN: '1.99.1'
+  XCODE: /Applications/Xcode_26.6.app
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install toolchains
+        run: |
+          sudo xcode-select --switch "$XCODE"
+          echo "LIBCLANG_PATH=$(dirname "$(dirname "$(xcrun --find clang)")")/lib" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add aarch64-apple-ios
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Cache Cargo downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ios-dev-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ios-dev-cargo-
+      - name: Cache FFmpeg and Rust build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target
+          key: ios-dev-target-${{ hashFiles('Cargo.lock', 'tools/macos/ffmpeg.json', 'tools/macos/build.py') }}-${{ github.sha }}
+          restore-keys: |
+            ios-dev-target-${{ hashFiles('Cargo.lock', 'tools/macos/ffmpeg.json', 'tools/macos/build.py') }}-
+            ios-dev-target-
+      - name: Install the launcher's packages
+        run: |
+          npm install --global "$(node --print "require('./apps/adv-launcher/package.json').packageManager")"
+          pnpm --dir apps/adv-launcher install --frozen-lockfile
+      - name: Fetch the pinned Wine build
+        run: |
+          mkdir -p "$RUNNER_TEMP/wine" "$RUNNER_TEMP/dist"
+          python3 tools/release/fetch_wine.py "$RUNNER_TEMP/wine"
+          echo "ADV_WINE_DIST=$RUNNER_TEMP/wine/wine11-sse-strip" >> "$GITHUB_ENV"
+      - name: Build the iOS app
+        run: |
+          python3 apps/adv-launcher/scripts/icons.py
+          python3 tools/macos/build.py --ios
+          cd apps/adv-launcher
+          PATH="$GITHUB_WORKSPACE/target/ios-ffmpeg/bin:$PATH" pnpm tauri ios build --ci --no-sign
+          cp src-tauri/gen/apple/build/arm64/Hitode.ipa "$RUNNER_TEMP/Hitode-unsigned.ipa"
+      - name: Package the IPAs
+        run: |
+          brew install ldid
+          dist="$RUNNER_TEMP/dist"
+          unsigned="$RUNNER_TEMP/Hitode-unsigned.ipa"
+          python3 tools/ios/sign_ipa.py "$unsigned" "$dist/Hitode-dev-ios.ipa"
+          python3 tools/ios/sign_ipa.py --trollstore "$unsigned" "$dist/Hitode-dev-ios-trollstore.ipa"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-dev
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7

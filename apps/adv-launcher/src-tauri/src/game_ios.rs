@@ -11,7 +11,7 @@ use adv_shell::{
 };
 use block2::RcBlock;
 use objc2::{
-    MainThreadMarker, msg_send,
+    MainThreadMarker, class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, ProtocolObject},
 };
@@ -375,8 +375,10 @@ fn hold_landscape(view: &UIView, landscape: bool) {
         let _: () = msg_send![controller, setPrefersHomeIndicatorAutoHidden: false];
         let edges: usize = if landscape { 15 } else { 0 };
         let _: () = msg_send![controller, setPreferredScreenEdgesDeferringSystemGestures: edges];
-        // On iOS 15 tao's orientation setter already calls attemptRotationToDeviceOrientation.
+        // setNeedsUpdateOfSupportedInterfaceOrientations is iOS 16+; on
+        // iOS 15 request rotation with the older class method it replaced.
         if !objc2::available!(ios = 16.0) {
+            let _: () = msg_send![class!(UIViewController), attemptRotationToDeviceOrientation];
             return;
         }
         let _: () = msg_send![controller, setNeedsUpdateOfSupportedInterfaceOrientations];

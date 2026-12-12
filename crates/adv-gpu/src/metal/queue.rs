@@ -209,14 +209,23 @@ impl Queue {
     pub(crate) fn wait(&mut self, token: Token, timeout: Duration) -> Result<bool> {
         self.device.inner.check()?;
         if self.event.signaledValue() < token.0 {
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            self.on_complete(
-                token,
-                Box::new(move || {
-                    let _ = sender.send(());
-                }),
-            );
-            let _ = receiver.recv_timeout(timeout);
+            // Poll instead of registering a Metal listener: notifyListener
+            // registration segfaults inside Metal on iOS 15.6 (see
+            // MainNotifier::on_complete), and this wait blocks anyway.
+            // TEMP-DIAG markers: remove before upstream.
+            crate::diag_marker(&format!(
+                "Q1 wait token={} signaled={}",
+                token.0,
+                self.event.signaledValue()
+            ));
+            let deadline = std::time::Instant::now().checked_add(timeout);
+            while self.event.signaledValue() < token.0 {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            crate::diag_marker("Q2 wait done");
         }
         Ok(self.poll()? >= token)
     }

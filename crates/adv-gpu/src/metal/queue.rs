@@ -209,22 +209,20 @@ impl Queue {
     pub(crate) fn wait(&mut self, token: Token, timeout: Duration) -> Result<bool> {
         self.device.inner.check()?;
         if self.event.signaledValue() < token.0 {
-            // Poll instead of registering a Metal listener: notifyListener
-            // registration segfaults inside Metal on iOS 15.6 (see
-            // MainNotifier::on_complete), and this wait blocks anyway.
             // TEMP-DIAG markers: remove before upstream.
             crate::diag_marker(&format!(
                 "Q1 wait token={} signaled={}",
                 token.0,
                 self.event.signaledValue()
             ));
-            let deadline = std::time::Instant::now().checked_add(timeout);
-            while self.event.signaledValue() < token.0 {
-                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_micros(200));
-            }
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            self.on_complete(
+                token,
+                Box::new(move || {
+                    let _ = sender.send(());
+                }),
+            );
+            let _ = receiver.recv_timeout(timeout);
             crate::diag_marker("Q2 wait done");
         }
         Ok(self.poll()? >= token)
@@ -397,24 +395,40 @@ unsafe impl Send for MainNotifier {}
 unsafe impl Sync for MainNotifier {}
 impl MainNotifier {
     pub(crate) fn on_complete(&self, token: Token, callback: Box<dyn FnOnce() + Send>) {
-        // Registering a listener for a value the event has already reached
-        // segfaults inside Metal on iOS 15.6 (first set_scale at startup,
-        // token 0 with signaledValue 0). Nothing is in flight for such a
-        // token, so deliver the callback on the main queue directly.
         // TEMP-DIAG markers: remove before upstream.
         crate::diag_marker(&format!(
             "N1 main-notifier token={} signaled={}",
             token.0,
             self.event.signaledValue()
         ));
-        if self.event.signaledValue() >= token.0 {
-            dispatch2::DispatchQueue::main().exec_async(move || callback());
-            crate::diag_marker("N2 main-notifier dispatched");
-            return;
-        }
         notify(&self.event, &self.listener, token, callback);
         crate::diag_marker("N3 main-notifier registered");
     }
+}
+
+type SharedEventHandler = dyn Fn(NonNull<ProtocolObject<dyn MTLSharedEvent>>, u64);
+
+struct SharedEventNotificationEncoding;
+
+// SAFETY: Clang's 64-bit encoding for MTLSharedEventNotificationBlock:
+// void (^)(id<MTLSharedEvent>, uint64_t). Metal on iOS 15 reads the block
+// signature at registration and segfaults when it is missing, so the block
+// must carry it. Fix from CJY-C/hitode ipados-15.5 (Jiyang Chen).
+unsafe impl block2::ManualBlockEncoding for SharedEventNotificationEncoding {
+    type Arguments = (NonNull<ProtocolObject<dyn MTLSharedEvent>>, u64);
+    type Return = ();
+    const ENCODING_CSTR: &'static std::ffi::CStr = cr#"v24@?0@"<MTLSharedEvent>"8Q16"#;
+}
+
+fn notification_block(callback: Box<dyn FnOnce() + Send>) -> block2::RcBlock<SharedEventHandler> {
+    let callback = Mutex::new(Some(callback));
+    block2::RcBlock::with_encoding::<_, _, _, SharedEventNotificationEncoding>(
+        move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| {
+            if let Some(callback) = callback.lock().unwrap().take() {
+                callback();
+            }
+        },
+    )
 }
 
 fn notify(
@@ -423,15 +437,50 @@ fn notify(
     token: Token,
     callback: Box<dyn FnOnce() + Send>,
 ) {
-    let callback = Mutex::new(Some(callback));
-    let block = block2::RcBlock::new(
-        move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| {
-            if let Some(callback) = callback.lock().unwrap().take() {
-                callback();
-            }
-        },
-    );
+    let block = notification_block(callback);
     unsafe {
         event.notifyListener_atValue_block(listener, token.0, block2::RcBlock::as_ptr(&block));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::sync::mpsc;
+
+    #[test]
+    fn shared_event_block_carries_the_clang_signature() {
+        unsafe extern "C" {
+            fn _Block_signature(block: *const c_void) -> *const c_char;
+        }
+        let block = notification_block(Box::new(|| {}));
+        // SAFETY: the Blocks runtime reads the descriptor of this live heap block.
+        let signature = unsafe { _Block_signature(block2::RcBlock::as_ptr(&block).cast()) };
+        assert!(!signature.is_null(), "Metal requires a block signature");
+        // SAFETY: a non-null signature points to a NUL-terminated ABI encoding.
+        let signature = unsafe { CStr::from_ptr(signature) };
+        assert_eq!(signature, cr#"v24@?0@"<MTLSharedEvent>"8Q16"#);
+    }
+
+    #[test]
+    fn shared_event_reports_reached_and_future_values_once() {
+        let (_device, mut queue) = test_device!(DeviceOptions::default());
+        let (done, received) = mpsc::channel();
+        let pending = done.clone();
+        let timeout = Duration::from_secs(10);
+
+        queue.inner.event.setSignaledValue(1);
+        queue.on_complete(Token(2), Box::new(move || pending.send(2).unwrap()));
+        queue.on_complete(Token(1), Box::new(move || done.send(1).unwrap()));
+        assert_eq!(received.recv_timeout(timeout), Ok(1));
+
+        queue.inner.event.setSignaledValue(2);
+        assert_eq!(received.recv_timeout(timeout), Ok(2));
+        queue.inner.event.setSignaledValue(3);
+        assert_eq!(
+            received.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

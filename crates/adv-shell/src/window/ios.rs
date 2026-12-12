@@ -423,6 +423,26 @@ define_class!(
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
             unsafe { let _: () = msg_send![super(self), layoutSubviews]; }
+            // TEMP-DIAG: one line proving which layer is short.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| unsafe {
+                let webview = &self.ivars().webview;
+                let scroll_view: Retained<UIView> = msg_send![&**webview, scrollView];
+                let behavior: isize = msg_send![&scroll_view, contentInsetAdjustmentBehavior];
+                let adjusted: objc2_ui_kit::UIEdgeInsets =
+                    msg_send![&scroll_view, adjustedContentInset];
+                eprintln!(
+                    "INSET-DIAG container={:?} webview={:?} behavior={} adjusted=({}, {}, {}, {}) safe={:?}",
+                    self.frame(),
+                    webview.frame(),
+                    behavior,
+                    adjusted.top,
+                    adjusted.left,
+                    adjusted.bottom,
+                    adjusted.right,
+                    self.safeAreaInsets(),
+                );
+            });
             self.place_game();
         }
         #[unsafe(method(safeAreaInsetsDidChange))]
@@ -482,6 +502,15 @@ impl GameContainer {
         webview.setAutoresizingMask(mask);
         webview.setOpaque(false);
         webview.setBackgroundColor(Some(&UIColor::clearColor()));
+        // WKWebView's scroll view defaults to .automatic content-inset
+        // adjustment: UIKit adds the safe area (status bar + home
+        // indicator) as content insets, shrinking the web viewport and
+        // leaving a black band at the bottom of the launcher. The page
+        // handles safe areas itself via env() with viewport-fit=cover.
+        unsafe {
+            let scroll_view: Retained<UIView> = msg_send![webview, scrollView];
+            let _: () = msg_send![&scroll_view, setContentInsetAdjustmentBehavior: 2isize];
+        }
         for swipe in &view.ivars().edge_swipes {
             // SAFETY: GameContainer implements this selector with the recognizer argument.
             unsafe {

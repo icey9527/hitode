@@ -423,26 +423,6 @@ define_class!(
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
             unsafe { let _: () = msg_send![super(self), layoutSubviews]; }
-            // TEMP-DIAG: one line proving which layer is short.
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| unsafe {
-                let webview = &self.ivars().webview;
-                let scroll_view: Retained<UIView> = msg_send![&**webview, scrollView];
-                let behavior: isize = msg_send![&scroll_view, contentInsetAdjustmentBehavior];
-                let adjusted: objc2_ui_kit::UIEdgeInsets =
-                    msg_send![&scroll_view, adjustedContentInset];
-                eprintln!(
-                    "INSET-DIAG container={:?} webview={:?} behavior={} adjusted=({}, {}, {}, {}) safe={:?}",
-                    self.frame(),
-                    webview.frame(),
-                    behavior,
-                    adjusted.top,
-                    adjusted.left,
-                    adjusted.bottom,
-                    adjusted.right,
-                    self.safeAreaInsets(),
-                );
-            });
             self.place_game();
         }
         #[unsafe(method(safeAreaInsetsDidChange))]

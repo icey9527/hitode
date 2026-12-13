@@ -11,7 +11,7 @@ use adv_shell::{
 };
 use block2::RcBlock;
 use objc2::{
-    MainThreadMarker, msg_send,
+    MainThreadMarker, class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, ProtocolObject},
 };

@@ -251,9 +251,10 @@
     width: 100%;
     max-width: 720px;
   }
-  /* Desktop pages on a tablet or an unfolded phone: the status bar and home
-     indicator. */
+  /* Desktop pages on a tablet or an unfolded phone: the status bar. The
+     bottom stays unpadded so scrolling reaches the screen edge instead of
+     disappearing under a blank strip above the home indicator. */
   .inset {
-    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) 0;
+    padding: var(--safe-top) var(--safe-right) 0 0;
   }
 </style>

@@ -18,9 +18,9 @@ pub use adv_runtime::system_font_families;
 pub use adv_runtime::wine::session::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
-    find_ci_child, is_known_save_dir_name, is_rollup_save_dir_name, is_safe_save_directory,
-    normalize_nfc, notify_names_changed as wine_names_changed,
-    server_started as wine_server_started, validate_save_registry_root,
+    find_ci_child, game_fonts, is_known_save_dir_name, is_rollup_save_dir_name,
+    is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
+    prefix_fonts, server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use execution::Execution;
@@ -50,6 +50,7 @@ pub use scaling::Scaling;
 pub mod overlay;
 mod performance;
 mod performance_hint;
+pub mod radial;
 mod record;
 #[cfg(host_view)]
 mod session;
@@ -72,6 +73,9 @@ pub struct Finished {
     pub registry: Option<adv_runtime::wine::session::RegistryReport>,
     /// Portable save locations observed during the run (WINE-SES-16).
     pub saves: Option<adv_runtime::wine::session::SaveObservation>,
+    /// Font families the game asked for that nothing installed provides,
+    /// for the player to supply; never part of a report.
+    pub missing_fonts: Vec<String>,
 }
 
 /// A run failure that still carries whatever anonymous summary was collected
@@ -660,7 +664,9 @@ impl Options {
                     }
                     options.cdroms.push((letter, PathBuf::from(path)));
                 }
-                "--wine" => options.wine = Some(PathBuf::from(value()?)),
+                "--wine" => {
+                    options.wine = Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
+                }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
                 "--no-time-skip" => options.time_skip = false,
@@ -1715,39 +1721,27 @@ pub fn run_cli() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "android")]
-fn configure_execution_thread(adpf_session: bool, adpf_threads: usize) -> String {
-    let (result, error, nice, query_error) = unsafe {
-        let tid = libc::gettid();
-        let result = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -2);
-        let error = if result == 0 { 0 } else { *libc::__errno() };
-        *libc::__errno() = 0;
-        let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
-        (result, error, nice, *libc::__errno())
-    };
+fn execution_scheduling(
+    applied: adv_sync::interactive::Applied,
+    adpf_session: bool,
+    adpf_threads: usize,
+) -> String {
+    let requested = adv_sync::interactive::Role::Execution.nice();
     format!(
-        "{{\"requested_nice\": -2, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"query_errno\": {}, \"adpf_session\": {}, \"adpf_threads\": {}}}",
-        if query_error == 0 {
-            nice.to_string()
-        } else {
-            "null".into()
-        },
-        result == 0 && query_error == 0 && nice == -2,
-        error,
-        query_error,
-        adpf_session,
-        adpf_threads
+        "{{\"requested_nice\": {requested}, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"adpf_session\": {adpf_session}, \"adpf_threads\": {adpf_threads}}}",
+        applied
+            .nice
+            .map_or_else(|| "null".into(), |nice| nice.to_string()),
+        applied.ok,
+        applied.error,
     )
 }
 
-#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-fn configure_execution_thread() -> String {
-    // The guest produces the next interactive frame on this worker.
-    let error = unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
-    };
+#[cfg(target_vendor = "apple")]
+fn execution_scheduling(applied: adv_sync::interactive::Applied) -> String {
     format!(
-        "{{\"requested_qos\": \"user_interactive\", \"applied\": {}, \"set_errno\": {error}}}",
-        error == 0
+        "{{\"requested_qos\": \"user_interactive\", \"applied\": {}, \"set_errno\": {}}}",
+        applied.ok, applied.error
     )
 }
 

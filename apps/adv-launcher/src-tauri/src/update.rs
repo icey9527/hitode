@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LATEST: &str = "https://api.github.com/repos/hitode-project/hitode/releases/latest";
-const RELEASES: &str = "https://github.com/hitode-project/hitode/releases";
+const LATEST: &str = "https://api.github.com/repos/icey9527/hitode/releases/latest";
+const RELEASES: &str = "https://github.com/icey9527/hitode/releases";
 #[cfg(target_os = "macos")]
-const DOWNLOAD_PREFIX: &str = "https://github.com/hitode-project/hitode/releases/download/";
+const DOWNLOAD_PREFIX: &str = "https://github.com/icey9527/hitode/releases/download/";
 #[cfg(target_os = "macos")]
 const SIGNATURE_DOMAIN: &str = "hitode-macos-update-v2";
 #[cfg(target_os = "macos")]
@@ -106,9 +106,19 @@ struct UpdateProgress {
     total: Option<u64>,
 }
 
-/// `v0.2.0` or `0.2.0` as a comparable triple; pre-release suffixes are not published as latest.
+/// `v0.2.0` or `0.2.0` as a comparable triple. This fork publishes its
+/// iOS 15 builds as `v0.3.3-clean.1`, so that suffix is accepted and
+/// ignored; other pre-release suffixes are not published as latest.
 fn version(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.trim().trim_start_matches('v').split('.');
+    let tag = tag.trim();
+    let core = match tag.split_once("-clean.") {
+        Some((core, build)) if !build.is_empty() && build.bytes().all(|b| b.is_ascii_digit()) => {
+            core
+        }
+        Some(_) => return None,
+        None => tag,
+    };
+    let mut parts = core.trim_start_matches('v').split('.');
     let mut next = || parts.next()?.parse().ok();
     let triple = (next()?, next()?, next()?);
     if parts.next().is_some() {
@@ -645,6 +655,8 @@ mod tests {
         assert_eq!(version("0.10.2"), Some((0, 10, 2)));
         assert!(version("v0.10.0") > version("v0.9.9"));
         assert_eq!(version("v0.3.0-rc.1"), None);
+        assert_eq!(version("v0.3.3-clean.1"), Some((0, 3, 3)));
+        assert_eq!(version("v0.3.3-clean.x"), None);
         assert_eq!(version("nightly"), None);
     }
 
@@ -764,13 +776,13 @@ mod tests {
                 ReleaseAsset {
                     name: "Hitode-0.3.1-macos-arm64.app.tar.gz".into(),
                     browser_download_url:
-                        "https://github.com/hitode-project/hitode/releases/download/v0.3.1/Hitode-0.3.1-macos-arm64.app.tar.gz"
+                        "https://github.com/icey9527/hitode/releases/download/v0.3.1/Hitode-0.3.1-macos-arm64.app.tar.gz"
                             .into(),
                 },
                 ReleaseAsset {
                     name: "Hitode-0.3.1-macos-arm64.app.tar.gz.sig".into(),
                     browser_download_url:
-                        "https://github.com/hitode-project/hitode/releases/download/v0.3.1/Hitode-0.3.1-macos-arm64.app.tar.gz.sig"
+                        "https://github.com/icey9527/hitode/releases/download/v0.3.1/Hitode-0.3.1-macos-arm64.app.tar.gz.sig"
                             .into(),
                 },
             ];
@@ -806,7 +818,7 @@ mod tests {
         fn redirect_policy_allows_only_https_github_hosts() {
             assert!(allowed_download_url(
                 &reqwest::Url::parse(
-                    "https://github.com/hitode-project/hitode/releases/download/v0.3.1/a"
+                    "https://github.com/icey9527/hitode/releases/download/v0.3.1/a"
                 )
                 .unwrap()
             ));

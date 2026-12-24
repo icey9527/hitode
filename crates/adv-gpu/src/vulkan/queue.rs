@@ -16,6 +16,7 @@ pub(super) struct Shared {
     pub(super) state: Mutex<State>,
     pub(super) descriptors: Mutex<Vec<binding::DescriptorArena>>,
     pub(super) storage_window: Mutex<Option<crate::Buffer>>,
+    pub(super) texels: OnceLock<Option<Arc<texels::Texels>>>,
 }
 pub(super) struct State {
     next: u64,
@@ -99,6 +100,7 @@ impl Queue {
             context,
             descriptors: Mutex::new(Vec::new()),
             storage_window: Mutex::new(None),
+            texels: OnceLock::new(),
             state: Mutex::new(State {
                 next: 1,
                 completed: 0,
@@ -141,7 +143,9 @@ impl Queue {
                 }
                 if backend
                     .context
-                    .result(unsafe { backend.context.device.device_wait_idle() })
+                    .result("device wait idle", unsafe {
+                        backend.context.device.device_wait_idle()
+                    })
                     .is_ok()
                 {
                     backend.dispatch_callbacks(&mut ready);
@@ -192,14 +196,16 @@ impl Queue {
         }
         #[cfg(not(target_os = "android"))]
         let _ = buffers;
-        context.result(unsafe { context.device.end_command_buffer(encoder.inner.command) })?;
+        context.result("end command buffer", unsafe {
+            context.device.end_command_buffer(encoder.inner.command)
+        })?;
         let mut state = self.shared.state.lock().unwrap();
         let token = state.next;
         let timeline = context.timeline_semaphore;
         let fence = if timeline == vk::Semaphore::null() {
             match state.fences.pop() {
                 Some(f) => f,
-                None => context.result(unsafe {
+                None => context.result("fence", unsafe {
                     context
                         .device
                         .create_fence(&vk::FenceCreateInfo::default(), None)
@@ -212,7 +218,7 @@ impl Queue {
         let signal = if buffers.is_empty() {
             vk::Semaphore::null()
         } else {
-            match context.result(state.sync.semaphore(context)) {
+            match context.result("signal semaphore", state.sync.semaphore(context)) {
                 Ok(semaphore) => semaphore,
                 Err(error) => {
                     if fence != vk::Fence::null() {
@@ -249,7 +255,7 @@ impl Queue {
                 .wait_semaphores(&state.sync.waits)
                 .wait_dst_stage_mask(&state.sync.stages);
         }
-        if let Err(error) = context.result(unsafe {
+        if let Err(error) = context.result("queue submit", unsafe {
             context
                 .device
                 .queue_submit(self.shared.handle, &[submit], fence)
@@ -364,7 +370,7 @@ impl Queue {
         if result == Err(vk::Result::TIMEOUT) {
             return Ok(false);
         }
-        context.result(result)?;
+        context.result("wait for submission", result)?;
         self.shared.poll_with_budget(None)?;
         Ok(true)
     }
@@ -463,7 +469,7 @@ impl Shared {
                     .wait_for_fences(&[fence], true, u64::MAX)
             }
         };
-        let _ = self.context.result(result);
+        let _ = self.context.result("wait for submission", result);
         let mut state = self.state.lock().unwrap();
         if state.end_fence_wait(fence) {
             let _ = unsafe { self.context.device.reset_fences(&[fence]) };
@@ -476,10 +482,9 @@ impl Shared {
         let state = self.state.lock().unwrap();
         let mut completed = state.completed;
         for submission in &state.pending {
-            if self
-                .context
-                .result(unsafe { self.context.device.get_fence_status(submission.fence) })?
-            {
+            if self.context.result("fence status", unsafe {
+                self.context.device.get_fence_status(submission.fence)
+            })? {
                 completed = submission.token;
             } else {
                 break;
@@ -496,14 +501,15 @@ impl Shared {
 
     fn wait_idle(&self) -> Result<()> {
         self.context.check()?;
-        self.context
-            .result(unsafe { self.context.device.device_wait_idle() })?;
+        self.context.result("device wait idle", unsafe {
+            self.context.device.device_wait_idle()
+        })?;
         let _ = self.poll_with_budget(None)?;
         self.context.reap(u64::MAX);
         Ok(())
     }
 
-    fn poll_with_budget(&self, budget: Option<usize>) -> Result<Token> {
+    pub(super) fn poll_with_budget(&self, budget: Option<usize>) -> Result<Token> {
         self.context.check()?;
         let _reaping = self.context.reaping.lock().unwrap();
         let mut retired_resources = Vec::new();
@@ -514,10 +520,9 @@ impl Shared {
             } else {
                 let mut completed = state.completed;
                 for submission in &state.pending {
-                    if self
-                        .context
-                        .result(unsafe { self.context.device.get_fence_status(submission.fence) })?
-                    {
+                    if self.context.result("fence status", unsafe {
+                        self.context.device.get_fence_status(submission.fence)
+                    })? {
                         completed = submission.token;
                     } else {
                         break;
@@ -537,8 +542,9 @@ impl Shared {
                 }
                 let fence = submission.fence;
                 if fence != vk::Fence::null() && !state.defer_fence_retire(fence) {
-                    self.context
-                        .result(unsafe { self.context.device.reset_fences(&[fence]) })?;
+                    self.context.result("reset fences", unsafe {
+                        self.context.device.reset_fences(&[fence])
+                    })?;
                     state.fences.push(fence);
                 }
                 let mut commands = submission.commands;

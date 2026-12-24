@@ -11,6 +11,7 @@ pub(in crate::d3d9) use state_map::{
     stage_value, transform_slot,
 };
 use state_map::{to_scissor, to_viewport};
+use std::rc::Rc;
 
 pub(super) type CapturedSpans = Vec<CapturedSpan>;
 
@@ -39,14 +40,27 @@ impl CapturedSpan {
     }
 }
 
+/// Raster state and fixed parameters independent of vertex storage, shader
+/// registers and current content versions.
+pub(super) struct Raster {
+    fixed_key: u128,
+    layout: core_fixed::Layout,
+    bias: Option<u32>,
+    pub lowered: core_fixed::Lowered,
+    pub raster_key: u128,
+    pub parameters: [[u32; 4]; 40],
+}
+
 pub(super) struct CachedFixed {
     state: Fixed,
+    raster: std::cell::RefCell<Option<Rc<Raster>>>,
     pub(super) captures: std::cell::RefCell<Option<CapturedSpans>>,
 }
 impl CachedFixed {
     pub(super) fn new(dialect: Dialect, width: u32, height: u32) -> Self {
         Self {
             state: state_map::defaults(dialect, width, height),
+            raster: Default::default(),
             captures: Default::default(),
         }
     }
@@ -133,6 +147,7 @@ pub(super) struct Draw {
     pub vertices: Arc<Vec<Vertex>>,
     pub texcoords: Option<(usize, Arc<Vec<[f32; 4]>>)>,
     pub state: DrawState,
+    pub raster_key: Option<u128>,
     pub programmable: Option<Arc<adv_device::gpu::ProgrammableDraw>>,
     pub recording_key: u128,
     pub program_key: u128,
@@ -277,11 +292,21 @@ pub(super) fn get_fvf(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u3
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderState",level=state)]
 pub(super) fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> u32 {
-    update_fixed(
+    let result = update_fixed(
         env,
         this.addr(),
         state_map::render(Dialect::D3D9, state, value),
-    )
+    );
+    if result == UNAVAILABLE
+        && matches!(state, 8 | 9 | 26 | 128..=135 | 151 | 167 | 184 | 198..=205)
+    {
+        adv_abi::warn_unavailable(
+            env,
+            "IDirect3DDevice9::SetRenderState",
+            &format!("unsupported render state; State={state:#x}; Value={value:#x}"),
+        );
+    }
+    result
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderState",level=implement)]
 fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPtr<u32>) -> u32 {
@@ -302,11 +327,21 @@ pub(super) fn set_stage(
     kind: i32,
     value: u32,
 ) -> u32 {
-    update_fixed(
+    let result = update_fixed(
         env,
         this.addr(),
         state_map::stage(Dialect::D3D9, stage, kind, value),
-    )
+    );
+    if result == UNAVAILABLE && matches!(kind, 1..=6 | 11 | 24) {
+        adv_abi::warn_unavailable(
+            env,
+            "IDirect3DDevice9::SetTextureStageState",
+            &format!(
+                "unsupported texture stage state; Stage={stage:#x}; Type={kind:#x}; Value={value:#x}"
+            ),
+        );
+    }
+    result
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetTextureStageState",level=implement)]
 fn get_stage(
@@ -360,10 +395,9 @@ fn set_viewport(env: &mut Env<'_>, this: GuestPtr<()>, viewport: GuestPtr<D3DVIE
     let Ok(v) = viewport.read(env.cpu) else {
         return INVALID;
     };
-    let Ok(target) = super::targets::draw_target(env, this.addr()) else {
+    let Ok(size) = super::targets::primary_size(env, this.addr()) else {
         return INVALID;
     };
-    let size = (target.image.width(), target.image.height());
     update_fixed(env, this.addr(), state_map::viewport(v, size))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetViewport",level=implement)]
@@ -467,7 +501,7 @@ pub(super) fn prepare_bound(
     kind: i32,
     count: u32,
     start: u32,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
 ) -> Result<Draw, u32> {
     programmable::prepare(env, pointer, kind, count, None, indices, start)
 }
@@ -502,7 +536,7 @@ pub(super) fn prepare(
     count: u32,
     data: GuestPtr<u8>,
     stride: u32,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
 ) -> Result<Draw, u32> {
     programmable::prepare(env, pointer, kind, count, Some((data, stride)), indices, 0)
 }
@@ -548,7 +582,7 @@ pub(super) fn prepare_state(
     pointer: u32,
     topology: Topology,
     vertex: Option<core_fixed::VertexProgram>,
-) -> Result<(Target, Option<Image>, core_fixed::Lowered), Rejected> {
+) -> Result<(Target, Option<Image>, Rc<Raster>), Rejected> {
     let d = device(env, pointer).ok_or(INVALID)?;
     let hot = d.hot.borrow();
     let f = &hot.fixed;
@@ -561,9 +595,9 @@ pub(super) fn prepare_state(
     } else {
         target
     };
-    let (image, lod) = if hot.shaders.pixel.is_some() {
-        (None, 0)
-    } else if let Some(id) = hot.texture {
+    let stages = hot.stages();
+    stages.validate()?;
+    let (image, lod) = if let Some(id) = hot.texture.filter(|_| stages.samples(0)) {
         let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
             return Err(rejected(
                 INVALID,
@@ -601,10 +635,30 @@ pub(super) fn prepare_state(
             && f.render[&core_fixed::Render::StencilEnable] != 0
             && super::depth::has_stencil(env, pointer),
         texture: image.as_ref().map(|image| (image.mip_levels(), lod)),
-        stage_zero_bound: hot.texture.is_some(),
+        stages,
     };
+    let fixed_key = hot.fixed_draw_key();
+    let bias = hot.zbias_scale.map(f32::to_bits);
+    if let Some(raster) = f.raster.borrow().as_ref()
+        && raster.fixed_key == fixed_key
+        && raster.bias == bias
+        && raster.layout == layout
+    {
+        return Ok((target, image, raster.clone()));
+    }
     let lowered = core_fixed::lower(f, &layout, state_map::rules(&hot))?;
-    Ok((target, image, lowered))
+    let raster_key = recording::raster_key(lowered.state);
+    let parameters = programmable::raster_parameters(f, stages, &lowered);
+    let raster = Rc::new(Raster {
+        fixed_key,
+        layout,
+        bias,
+        lowered,
+        raster_key,
+        parameters,
+    });
+    *f.raster.borrow_mut() = Some(raster.clone());
+    Ok((target, image, raster))
 }
 
 pub(super) fn topology(kind: i32) -> Result<Topology, u32> {
@@ -624,7 +678,6 @@ impl From<core_fixed::LowerError> for Rejected {
         match error {
             InvalidValue => INVALID.into(),
             EmptyScissor => rejected(INVALID, "scissor rectangle is empty outside render target"),
-            TextureOperation => UNAVAILABLE.into(),
             TextureArgument => rejected(
                 UNAVAILABLE,
                 "texture stage 1 argument source is unavailable",
@@ -756,10 +809,6 @@ pub(super) fn multiply_transform_cached(
     f.state_mut()
         .apply(Setting::MultiplyTransform(slot, matrix))
         .changed
-}
-
-pub(super) fn second_stage(f: &Fixed, textures: [bool; 2]) -> Result<Option<[u32; 4]>, Rejected> {
-    core_fixed::second_stage(f, textures, state_map::RULES).map_err(Into::into)
 }
 
 #[cfg(test)]

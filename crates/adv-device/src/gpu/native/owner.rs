@@ -6,7 +6,8 @@ use super::resources::Storage;
 use super::stream::{Binding, Bytes, Chunk, Command, Consumer, Draw, UploadSource, Waker};
 use super::{Depth, Image, backing, modern, pass};
 use crate::frame::{Base, Frame, Presenter, SwapImage};
-use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy};
+use crate::gpu::AlphaMode;
+use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy, Load};
 use adv_gpu::resource::BufferSlice;
 use adv_gpu::{Encoder, Extent, Queue, Rect, RenderPassDesc, Span, Token};
 use std::collections::VecDeque;
@@ -124,7 +125,7 @@ struct State {
     expansion: super::expand::Ring,
     uniforms: Vec<super::UniformWindow>,
     timestamp_pipeline: Option<adv_gpu::ComputePipeline>,
-    depths: Vec<Depth>,
+    depths: Vec<std::sync::Weak<backing::DepthBuffer>>,
     run: Run,
     chunks: VecDeque<Chunk>,
     cursor: (usize, usize),
@@ -373,6 +374,17 @@ impl State {
                 self.recycle(chunk, consumer);
             }
             let (chunk, at) = self.cursor;
+            let count = pass::modern_run(&self.chunks[chunk].commands[at..]);
+            if count > 1 {
+                self.encoder();
+                draw_modern_run(
+                    self.encoder.as_mut().unwrap(),
+                    &self.chunks[chunk].commands[at..at + count],
+                    &mut self.uniforms,
+                );
+                self.cursor.1 += count;
+                continue;
+            }
             let command = std::mem::replace(&mut self.chunks[chunk].commands[at], Command::Submit);
             if matches!(
                 command,
@@ -693,6 +705,24 @@ impl State {
                     self.retain_upload(staged);
                 }
             }
+            Command::CopyFront { swap, destination } => {
+                let backing = swap.owner.lock().unwrap();
+                self.encoder().copy_image(
+                    ImageCopy {
+                        image: backing.front(),
+                        mip: 0,
+                        layer: 0,
+                        origin: (0, 0, 0),
+                    },
+                    ImageCopy {
+                        image: &destination,
+                        mip: 0,
+                        layer: 0,
+                        origin: (0, 0, 0),
+                    },
+                    destination.desc().size,
+                );
+            }
             Command::Copy {
                 source,
                 rect,
@@ -717,7 +747,7 @@ impl State {
                     extent(rect),
                 );
             }
-            Command::DiscardDepth(depth) => depth.0.owner.lock().unwrap().discard(),
+            Command::DiscardDepth(depth) => self.track_depth(&depth).discard(),
             Command::Readback {
                 image,
                 regions,
@@ -756,6 +786,7 @@ impl State {
             }
             Command::PresentSwap {
                 image,
+                base_video,
                 damage,
                 serial,
                 video,
@@ -785,6 +816,7 @@ impl State {
                         serial,
                         base: Base::Gpu {
                             image: swap,
+                            base_video,
                             damage,
                             ready,
                         },
@@ -833,12 +865,7 @@ impl State {
         pipeline: &adv_gpu::RenderPipeline,
     ) -> adv_gpu::Result<()> {
         let draw = &render.draw;
-        for binding in render.vertex.iter().chain(&render.fragment) {
-            binding.retain_uniform(&mut self.uniforms);
-        }
-        if let Some((index, _)) = &draw.index {
-            index.retain(&mut self.uniforms);
-        }
+        render.retain_uniforms(&mut self.uniforms);
         let predicated = draw
             .predicate
             .as_ref()
@@ -960,10 +987,23 @@ impl State {
             .write_timestamp(&slot.set, slot.index, &pipeline)
     }
 
-    fn end_frame(&mut self) {
-        for depth in self.depths.drain(..) {
-            depth.0.owner.lock().unwrap().end_frame();
+    fn track_depth<'a>(
+        &mut self,
+        depth: &'a Depth,
+    ) -> std::sync::MutexGuard<'a, backing::DepthBacking> {
+        let mut backing = depth.0.owner.lock().unwrap();
+        if !backing.tracked {
+            self.depths.push(Arc::downgrade(&depth.0));
+            backing.tracked = true;
         }
+        backing
+    }
+    fn end_frame(&mut self) {
+        self.depths.retain(|depth| {
+            depth
+                .upgrade()
+                .is_some_and(|depth| depth.owner.lock().unwrap().end_frame())
+        });
     }
     fn submit(&mut self, image: Option<&mut adv_gpu::PresentImage>) -> adv_gpu::Result<Token> {
         let encoder = self
@@ -999,18 +1039,7 @@ impl State {
         let depth_image = depth
             .as_ref()
             .map(|depth| {
-                if !self
-                    .depths
-                    .iter()
-                    .any(|other| Arc::ptr_eq(&other.0, &depth.0))
-                {
-                    self.depths.push(depth.clone());
-                }
-                depth
-                    .0
-                    .owner
-                    .lock()
-                    .unwrap()
+                self.track_depth(depth)
                     .attachment(depth, self.queue.device(), &run.passes)
             })
             .transpose()?;
@@ -1034,11 +1063,29 @@ impl State {
             let desc = RenderPassDesc {
                 colors: colors
                     .iter()
-                    .map(|view| ColorAttachment {
-                        view,
-                        load: plan.color.0,
-                        store: plan.color.1,
-                        resolve: None,
+                    .zip(&targets)
+                    .map(|(view, image)| {
+                        let mut load = plan.color.0;
+                        if let Load::Clear(color) = &mut load {
+                            if view.format() == adv_gpu::Format::B5g6r5Unorm {
+                                let quantize = |value: f64, shift: u32, max: f64| {
+                                    let channel = (value.clamp(0., 1.) * 255.).round() as u8;
+                                    f64::from(channel >> shift) / max
+                                };
+                                color[0] = quantize(color[0], 3, 31.);
+                                color[1] = quantize(color[1], 2, 63.);
+                                color[2] = quantize(color[2], 3, 31.);
+                                color[3] = 1.;
+                            } else if image.alpha_mode() == AlphaMode::Opaque {
+                                color[3] = 1.;
+                            }
+                        }
+                        ColorAttachment {
+                            view,
+                            load,
+                            store: plan.color.1,
+                            resolve: None,
+                        }
                     })
                     .collect(),
                 depth_stencil: depth_image.as_ref().map(|image| DepthAttachment {
@@ -1171,6 +1218,43 @@ fn extent(rect: Rect) -> Extent {
         depth_or_layers: 1,
     }
 }
+fn draw_modern_run(
+    encoder: &mut Encoder,
+    commands: &[Command],
+    windows: &mut Vec<super::UniformWindow>,
+) {
+    let Command::DrawModern(first, pipeline) = &commands[0] else {
+        unreachable!()
+    };
+    let mut pass = begin_modern_pass(encoder, &first.draw, pipeline, (true, true));
+    for command in commands {
+        let Command::DrawModern(render, pipeline) = command else {
+            unreachable!()
+        };
+        render.retain_uniforms(windows);
+        encode_modern_draw(
+            &mut pass,
+            (&render.draw, pipeline),
+            (&render.vertex, &render.fragment),
+            &render.draw.arguments,
+            None,
+        );
+    }
+}
+
+fn begin_modern_pass<'a>(
+    encoder: &'a mut Encoder,
+    draw: &modern::ModernDraw,
+    pipeline: &adv_gpu::RenderPipeline,
+    chunk: (bool, bool),
+) -> adv_gpu::RenderPass<'a> {
+    let desc = pass::modern_attachments(draw, chunk);
+    let slots = draw
+        .color_slots
+        .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
+    encoder.render_pass_for_pipeline(&desc, slots, pipeline)
+}
+
 pub(super) fn draw_modern_pass(
     encoder: &mut Encoder,
     (draw, pipeline): (&modern::ModernDraw, &adv_gpu::RenderPipeline),
@@ -1179,17 +1263,33 @@ pub(super) fn draw_modern_pass(
     statistics: Option<&modern::QuerySlot>,
     chunk: (bool, bool),
 ) {
-    #[cfg(target_vendor = "apple")]
-    let _ = statistics;
     let aliases = || fragment.iter().filter_map(modern::BoundSlot::image_alias);
     for alias in aliases() {
         alias.copy(encoder, false);
     }
-    let desc = pass::modern_attachments(draw, chunk);
-    let slots = draw
-        .color_slots
-        .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
-    let mut pass = encoder.render_pass_for_pipeline(&desc, slots, pipeline);
+    let mut pass = begin_modern_pass(encoder, draw, pipeline, chunk);
+    encode_modern_draw(
+        &mut pass,
+        (draw, pipeline),
+        (vertex, fragment),
+        arguments,
+        statistics,
+    );
+    drop(pass);
+    for alias in aliases() {
+        alias.copy(encoder, true);
+    }
+}
+
+fn encode_modern_draw(
+    pass: &mut adv_gpu::RenderPass<'_>,
+    (draw, pipeline): (&modern::ModernDraw, &adv_gpu::RenderPipeline),
+    (vertex, fragment): (&[modern::BoundSlot], &[modern::BoundSlot]),
+    arguments: &modern::DrawArguments,
+    statistics: Option<&modern::QuerySlot>,
+) {
+    #[cfg(target_vendor = "apple")]
+    let _ = statistics;
     pass.set_pipeline(pipeline);
     let [x, y, w, h, min, max] = draw.viewport;
     pass.set_viewport(x, y, w, h, min, max);
@@ -1239,10 +1339,6 @@ pub(super) fn draw_modern_pass(
     }
     if draw.occlusion.is_some() {
         pass.end_occlusion();
-    }
-    drop(pass);
-    for alias in aliases() {
-        alias.copy(encoder, true);
     }
 }
 
@@ -1421,6 +1517,7 @@ mod tests {
     fn present(image: &Image, damage: crate::frame::Region, serial: u64) -> Command {
         Command::PresentSwap {
             image: image.clone(),
+            base_video: None,
             damage,
             serial,
             video: Arc::from([]),
@@ -2050,7 +2147,7 @@ struct Color {rgba:vec4<f32>}
 
     // spec: GFX-PASS-2
     #[test]
-    fn depth_is_transient_until_stored_and_becomes_transient_again() {
+    fn depth_is_transient_until_stored_and_a_discard_keeps_its_image() {
         let Some((device, queue)) = open() else {
             return;
         };
@@ -2092,10 +2189,24 @@ struct Color {rgba:vec4<f32>}
             Some((Load::Clear(1.), Store::Store))
         );
         h.producer.push(clear_depth());
-        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(Command::DiscardDepth(depth.clone()));
         h.producer.push(present(&image, whole(&image), 3));
         h.drain();
-        assert!(h.state.passes[2].transient);
+        assert!(!h.state.passes[2].transient);
+        assert_eq!(h.state.depths.len(), 1);
+        for _ in 0..backing::DEPTH_IDLE_FRAMES {
+            h.state.end_frame();
+        }
+        assert!(h.state.depths.is_empty());
+        h.producer.push(clear_depth());
+        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(present(&image, whole(&image), 4));
+        h.drain();
+        assert!(h.state.passes[3].transient);
+        assert_eq!(
+            h.state.passes[2].depth,
+            Some((Load::Clear(1.), Store::DontCare))
+        );
     }
 
     // spec: GFX-INPUT-7, GFX-INPUT-1

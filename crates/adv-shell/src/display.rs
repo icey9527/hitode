@@ -408,7 +408,11 @@ pub(crate) fn channel_with_cache(
         },
     ))
 }
-#[cfg(any(target_os = "macos", all(test, feature = "media")))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    all(test, feature = "media")
+))]
 pub(crate) fn headless(
     software: bool,
     view: (u32, u32),
@@ -466,9 +470,10 @@ fn format(f: frame::PixelFormat) -> adv_display::stages::ingest::PixelFormat {
     }
 }
 fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
-    let (canvas, base, kind, changed, slot) = match frame.base {
+    let (canvas, base, kind, changed, base_video, slot) = match frame.base {
         frame::Base::Gpu {
             image,
+            base_video,
             damage: d,
             ready,
         } => {
@@ -486,6 +491,7 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
                 base,
                 plan::BaseKind::Gpu { presentable },
                 d,
+                base_video,
                 None,
             )
         }
@@ -515,6 +521,7 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
                     ),
                 },
                 d,
+                None,
                 Some(slot),
             )
         }
@@ -524,6 +531,7 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
         canvas,
         base: kind,
         damage: changed,
+        base_video,
         video: Default::default(),
         cursor_regions: Default::default(),
         windows: frame
@@ -543,7 +551,14 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
         .map(|w| adv_display::windows::Window {
             id: w.id,
             size: (w.width, w.height),
-            pixels: w.pixels.clone(),
+            pixels: match &w.pixels {
+                frame::WindowPixels::Software(bytes) => {
+                    adv_display::windows::WindowPixels::Software(bytes.clone())
+                }
+                frame::WindowPixels::Gpu(image) => {
+                    adv_display::windows::WindowPixels::Gpu(image.clone())
+                }
+            },
             layered: w.layered,
             version: w.version,
         })
@@ -1004,6 +1019,7 @@ mod tests {
             let (mapped, slot) = map(frame::Frame {
                 serial: 6,
                 base: frame::Base::Gpu {
+                    base_video: None,
                     image,
                     damage: frame::Region::empty((8, 8)),
                     ready: adv_gpu::Token(7),
@@ -1250,6 +1266,7 @@ mod tests {
         let make_frame = |serial| frame::Frame {
             serial,
             base: frame::Base::Gpu {
+                base_video: None,
                 image: SwapImage::Private(image.clone()),
                 damage: adv_device::frame::Region::whole((64, 64)),
                 ready: adv_gpu::Token(0),
@@ -1296,42 +1313,32 @@ mod tests {
 
     // spec: HOST-VIEW-9
     #[test]
-    fn display_pipeline_cache_persists_and_reloads_across_sessions() {
+    fn display_pipeline_cache_respects_device_support_across_sessions() {
         let dir =
             std::env::temp_dir().join(format!("adv-shell-display-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (device, queue) = open(false, Some(dir.clone())).unwrap();
-        let wake = WakeEvent::new().unwrap();
-        let (startup, _ui) = channel_with_cache(
-            device.clone(),
-            queue,
-            Box::new(adv_display::compositor::HeadlessCompositor::new(
-                platform_caps(Some(&device)),
-            )),
-            (640, 480),
-            wake.clone(),
-            Some(&dir),
-        )
-        .unwrap();
-        drop(startup);
         let cache_file = display_pipeline_cache_path(&dir);
-        assert!(
-            cache_file.exists(),
-            "display pipeline cache should persist on presenter drop"
-        );
-        let (device2, queue2) = open(false, Some(dir.clone())).unwrap();
-        let (startup2, _ui2) = channel_with_cache(
-            device2.clone(),
-            queue2,
-            Box::new(adv_display::compositor::HeadlessCompositor::new(
-                platform_caps(Some(&device2)),
-            )),
-            (640, 480),
-            wake,
-            Some(&dir),
-        )
-        .unwrap();
-        drop(startup2);
+        assert!(!cache_file.try_exists().unwrap());
+        for _ in 0..2 {
+            let (device, queue) = open(false, Some(dir.clone())).unwrap();
+            let persists = device
+                .caps()
+                .features
+                .contains(adv_gpu::Features::PIPELINE_CACHE);
+            let compositor =
+                adv_display::compositor::HeadlessCompositor::new(platform_caps(Some(&device)));
+            let (startup, _ui) = channel_with_cache(
+                device,
+                queue,
+                Box::new(compositor),
+                (640, 480),
+                WakeEvent::new().unwrap(),
+                Some(&dir),
+            )
+            .unwrap();
+            drop(startup);
+            assert_eq!(cache_file.try_exists().unwrap(), persists);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

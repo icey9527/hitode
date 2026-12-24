@@ -30,6 +30,10 @@ struct RealProgress {
     elapsed_us: u64,
     clamps: u64,
     discarded_us: u64,
+    /// The scheduler is idle until a blocked clock read can observe this tick.
+    poll_deadline: Option<u64>,
+    /// Accepted wall time beyond that tick, shared by every clock consumer.
+    deferred_us: u64,
 }
 impl RealProgress {
     fn observe(&mut self, wall_us: u64, allowance: Allowance, origin_us: u64) -> u64 {
@@ -47,7 +51,18 @@ impl RealProgress {
             self.clamps = self.clamps.saturating_add(1);
             self.discarded_us = self.discarded_us.saturating_add(delta - accepted);
         }
-        self.elapsed_us = self.elapsed_us.saturating_add(accepted);
+        let mut advance = accepted;
+        if let Some(deadline) = self.poll_deadline {
+            let remaining = deadline.saturating_sub(origin_us + self.elapsed_us);
+            if accepted >= remaining {
+                self.poll_deadline = None;
+                if remaining > 0 && accepted - remaining >= crate::sched::TICK_US {
+                    advance = remaining;
+                    self.deferred_us = accepted - remaining;
+                }
+            }
+        }
+        self.elapsed_us = self.elapsed_us.saturating_add(advance);
         self.elapsed_us
     }
 }
@@ -67,6 +82,8 @@ pub enum ClockMode {
 pub struct Clock {
     /// Added to every reading so tick counts don't start at zero (some code treats 0 as unset).
     pub epoch_us: u64,
+    /// Added to the wall clock the guest reads; elapsed time does not change.
+    pub wall_offset_us: i64,
     state: std::rc::Rc<ClockState>,
 }
 
@@ -80,6 +97,24 @@ struct ClockState {
     poll: Cell<ClockPoll>,
     #[cfg(target_arch = "aarch64")]
     host: CounterClock,
+}
+
+impl ClockState {
+    fn credit_deferred(&self, limit: u64) -> u64 {
+        let mut progress = self.real_progress.get();
+        let credit = progress.deferred_us.min(limit);
+        if credit != 0 {
+            progress.elapsed_us += credit;
+            progress.deferred_us -= credit;
+            self.real_progress.set(progress);
+        }
+        credit
+    }
+
+    fn work(&self) {
+        self.credit_deferred(u64::MAX);
+        self.activity.set(self.activity.get().wrapping_add(1));
+    }
 }
 
 /// The same monotonic hardware counter the native executor uses for deadlines.
@@ -139,6 +174,7 @@ impl Clone for Clock {
     fn clone(&self) -> Self {
         Self {
             epoch_us: self.epoch_us,
+            wall_offset_us: self.wall_offset_us,
             state: std::rc::Rc::new((*self.state).clone()),
         }
     }
@@ -163,6 +199,7 @@ impl Clock {
     fn new(mode: ClockMode) -> Self {
         Self {
             epoch_us: 1_000_000,
+            wall_offset_us: 0,
             state: std::rc::Rc::new(ClockState {
                 mode: Cell::new(mode),
                 active_skip_us: Cell::new(0),
@@ -255,16 +292,14 @@ impl Clock {
     }
 
     pub(crate) fn work(&self) {
-        self.state
-            .activity
-            .set(self.state.activity.get().wrapping_add(1));
+        self.state.work();
     }
 
     /// # Safety
     /// `state` must name the live execution owner's shared clock storage.
     pub unsafe fn body_work(state: *const std::ffi::c_void) {
         let state = unsafe { &*state.cast::<ClockState>() };
-        state.activity.set(state.activity.get().wrapping_add(1));
+        state.work();
     }
 
     /// Admit a clock read without changing clock or admission state on a wait.
@@ -283,7 +318,9 @@ impl Clock {
         }
         let mut poll = state.poll.get();
         let activity = state.activity.get();
-        if poll.next_streak(context, activity, now) >= POLL_STREAK {
+        if poll.next_streak(context, activity, now) >= POLL_STREAK
+            || progress.is_some_and(|p| p.deferred_us != 0)
+        {
             return None;
         }
         if let ClockMode::Virtual(time) = mode {
@@ -297,9 +334,21 @@ impl Clock {
         Some(now)
     }
 
+    /// Only idle host waits may defer a late wake. A runnable peer can
+    /// already have observed a later timestamp and must never be rewound.
+    pub(crate) fn idle_until_poll(&mut self, deadline: u64) {
+        self.begin_wait(Some(deadline));
+        let mut progress = self.state.real_progress.get();
+        progress.poll_deadline = Some(deadline);
+        self.state.real_progress.set(progress);
+    }
+
     /// Account the host's planned idle interval. An indefinite object/input
     /// wait permits elapsed wall time; no simulation was runnable in that time.
     pub fn begin_wait(&mut self, deadline: Option<u64>) {
+        if matches!(self.state.allowance.get(), Allowance::Working) {
+            self.state.credit_deferred(u64::MAX);
+        }
         self.now_us();
         self.state
             .allowance
@@ -310,6 +359,9 @@ impl Clock {
     /// consumes only actual elapsed time and leaves no future waiting credit.
     pub fn begin_work(&mut self) {
         self.now_us();
+        let mut progress = self.state.real_progress.get();
+        progress.poll_deadline = None;
+        self.state.real_progress.set(progress);
         self.state.allowance.set(Allowance::Working);
     }
 
@@ -337,7 +389,7 @@ impl Clock {
 
     /// The guest's UTC time as an NT system time (100 ns units since 1601).
     /// Virtual runs start at a fixed date; real runs read the host's wall
-    /// clock.
+    /// clock. Both add `wall_offset_us`.
     pub fn system_time(&mut self) -> u64 {
         let unix_us = if self.is_virtual() {
             VIRTUAL_START_UNIX * 1_000_000 + self.guest_now_us() - self.epoch_us
@@ -348,7 +400,7 @@ impl Clock {
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0)
         };
-        UNIX_EPOCH_SYSTEM_TIME + unix_us * 10
+        (UNIX_EPOCH_SYSTEM_TIME + unix_us * 10).saturating_add_signed(self.wall_offset_us * 10)
     }
 
     /// Virtual mode: move time forward to `us` (never backwards). Real mode: no-op.
@@ -461,17 +513,29 @@ pub fn poll_clock(
     let now = env.sys.clock.guest_now_us();
     let clock = &env.sys.clock;
     let mut poll = clock.state.poll.get();
-    poll.record(env.context, clock.activity(), now);
-    clock.state.poll.set(poll);
-    if poll.streak < POLL_STREAK {
-        return finish(env, now);
+    let activity = clock.activity();
+    // An overslept idle tick is already paid for. Advance the machine clock
+    // before returning, so QPC, deadlines and other threads see the same time.
+    let next_ms = crate::sched::next_tick(now + 1);
+    let deferred = clock.state.real_progress.get().deferred_us != 0;
+    let same_tick = poll.read_us / crate::sched::TICK_US == now / crate::sched::TICK_US;
+    poll.record(env.context, activity, now);
+    if deferred && same_tick {
+        poll.read_us += clock.state.credit_deferred(next_ms - now);
     }
-    let next_ms = (now / 1000 + 1) * 1000;
+    clock.state.poll.set(poll);
+    if deferred || poll.streak < POLL_STREAK {
+        return finish(env, poll.read_us);
+    }
     Outcome::block_timed(Wait::ClockPoll(next_ms), move |env, _| {
         let now = env.sys.clock.guest_now_us();
         let clock = &env.sys.clock;
         let mut poll = clock.state.poll.get();
-        (poll.activity, poll.read_us) = (clock.activity(), now);
+        if poll.context == Some(env.context) && poll.activity == activity {
+            poll.read_us = now;
+        } else {
+            poll.record(env.context, clock.activity(), now);
+        }
         clock.state.poll.set(poll);
         finish(env, now)
     })
@@ -499,6 +563,21 @@ mod tests {
         assert_eq!(clock.state.poll.get().streak, 1);
         assert!(unsafe { Clock::body_poll(clock.body_pointer(), clock.epoch_us, 1) }.is_some());
         assert_eq!(clock.state.poll.get().streak, 1);
+    }
+
+    // spec: WINE-SES-4
+    #[test]
+    fn a_date_offset_moves_the_wall_clock_alone() {
+        const DAY_US: i64 = 86_400_000_000;
+        let mut clock = Clock::virtual_time();
+        let (wall, elapsed) = (clock.system_time(), clock.now_us());
+        for days in [53, -16_800] {
+            clock.wall_offset_us = days * DAY_US;
+            // Each reading moves virtual time a little, far less than a second.
+            let moved = clock.system_time().cast_signed() - wall.cast_signed();
+            assert!((0..10_000_000).contains(&(moved - days * DAY_US * 10)));
+            assert!(clock.now_us() - elapsed < 1_000_000);
+        }
     }
 
     // spec: NAT-BODY-2
@@ -595,5 +674,130 @@ mod tests {
         clock.resume();
         std::thread::sleep(std::time::Duration::from_millis(2));
         assert!(clock.now_us() > stopped);
+    }
+
+    fn poll_machine(clock: Clock) -> crate::Machine<adv_cpu::JitCpu> {
+        struct EmptyResolver;
+        impl crate::Resolver for EmptyResolver {
+            fn host_fn(&self, _: &str, _: &str) -> Option<crate::HostFn> {
+                None
+            }
+            fn provides(&self, _: &str) -> bool {
+                false
+            }
+        }
+        crate::Machine::new(
+            adv_cpu::JitCpu::new(crate::layout::PARK_ADDR, false).unwrap(),
+            EmptyResolver,
+            clock,
+        )
+        .unwrap()
+    }
+
+    // spec: PROC-CLOCK-3
+    #[test]
+    fn a_peer_read_while_blocked_cannot_be_rewound_on_resume() {
+        let mut machine = poll_machine(Clock::virtual_time());
+        let mut env = crate::Env {
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            context: 0,
+            thunk: 0,
+        };
+        let mut last = 0;
+        for _ in 0..super::POLL_STREAK - 1 {
+            match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
+                crate::Outcome::Return(ms) => last = ms,
+                _ => panic!("expected immediate return before streak"),
+            }
+        }
+        let target_ms = last + 1;
+        let then =
+            match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
+                crate::Outcome::Block {
+                    wait: crate::Wait::ClockPoll(at),
+                    then,
+                    ..
+                } => {
+                    assert_eq!(at, u64::from(target_ms) * 1000);
+                    then
+                }
+                _ => panic!("expected ClockPoll block"),
+            };
+        env.sys
+            .clock
+            .advance_to(u64::from(target_ms + 3) * 1000 + 250);
+        let peer =
+            unsafe { Clock::body_poll(env.sys.clock.body_pointer(), env.sys.clock.epoch_us, 1) }
+                .unwrap();
+        let first = then(&mut env, crate::Resume::Woke(crate::WakeReason::Timeout));
+        assert!(matches!(first, crate::Outcome::Return(ms) if ms == (peer / 1000) as u32));
+        assert_eq!(env.sys.clock.state.poll.get().streak, 1);
+    }
+
+    // spec: PROC-CLOCK-3, PROC-CLOCK-6
+    #[test]
+    fn late_idle_polls_advance_the_shared_clock_at_each_tick() {
+        // Machine setup can exceed the passive step limit on a busy host.
+        let mut clock = Clock::real();
+        clock.pause();
+        let mut machine = poll_machine(clock);
+        let mut env = crate::Env {
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            context: 0,
+            thunk: 0,
+        };
+        let read = |env: &mut crate::Env<'_>| {
+            super::poll_clock(env, |_, us| crate::Outcome::Return((us / 1000) as u32))
+        };
+        for _ in 1..super::POLL_STREAK {
+            assert!(matches!(read(&mut env), crate::Outcome::Return(_)));
+        }
+        let crate::Outcome::Block {
+            wait: crate::Wait::ClockPoll(deadline),
+            then,
+            ..
+        } = read(&mut env)
+        else {
+            panic!("expected a clock wait");
+        };
+        let advance = |clock: &Clock, delta| {
+            let mut progress = clock.state.real_progress.get();
+            progress.observe(
+                progress.observed_us + delta,
+                clock.state.allowance.get(),
+                clock.epoch_us,
+            );
+            clock.state.real_progress.set(progress);
+        };
+        let clock = &mut env.sys.clock;
+        clock.idle_until_poll(deadline);
+        advance(clock, deadline - clock.now_us() + 3250);
+        clock.begin_work();
+        let first = then(&mut env, crate::Resume::Woke(crate::WakeReason::Timeout));
+        assert!(matches!(first, crate::Outcome::Return(ms) if u64::from(ms) == deadline / 1000));
+        assert_eq!(env.sys.clock.qpc(), deadline * 10);
+        // The admission gap only proves a busy wait. It cannot discard time.
+        advance(&env.sys.clock, 60);
+        for tick in 1..=3 {
+            let clock = &env.sys.clock;
+            let before = clock.now_us();
+            assert_eq!(
+                unsafe { Clock::body_poll(clock.body_pointer(), clock.epoch_us, 0) },
+                None
+            );
+            assert_eq!(clock.now_us(), before);
+            let expected = deadline + tick * 1000;
+            assert!(
+                matches!(read(&mut env), crate::Outcome::Return(ms) if u64::from(ms) == expected / 1000)
+            );
+            assert_eq!(env.sys.clock.qpc(), expected * 10);
+        }
+        env.sys.clock.work();
+        assert_eq!(env.sys.clock.now_us(), deadline + 3310);
+        assert_eq!(env.sys.clock.passive_stalls(), (0, 0));
     }
 }

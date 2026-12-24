@@ -28,11 +28,9 @@
 //!
 //! A depth buffer starts without memory. A pass whose plan stores depth
 //! ([`super::pass::Pass::depth`] or `stencil` with `Store::Store`) gives it a
-//! real allocation first; until then, and again after a frame in which no
-//! pass stored it, it is transient (`Usage::TRANSIENT`: memoryless on Apple,
-//! lazily allocated on Vulkan) and the real allocation is freed. A pass that
-//! loads depth always follows one that stored it, so transient memory is
-//! never loaded.
+//! real allocation first. After discard, a real allocation can be reused
+//! until it has been idle for 120 frames, including frames that never bind
+//! it. Stored contents stay live until consumed or explicitly discarded.
 
 /// Shared by the images of one swap buffer.
 pub(crate) struct Swap {
@@ -49,6 +47,9 @@ pub(crate) struct Swap {
 pub(super) struct SwapBacking {
     current: Option<crate::frame::SwapImage>,
     previous: Option<crate::frame::SwapImage>,
+    /// Role changes may repair from an unfinished current buffer. Keep the
+    /// last publication separate until the next Present.
+    front: Option<adv_gpu::Image>,
     pool: Option<adv_gpu::PresentPool>,
     role: Option<bool>,
     /// Presents of this swap by serial, oldest first.
@@ -67,12 +68,21 @@ pub(crate) struct DepthBuffer {
     pub(super) owner: std::sync::Mutex<DepthBacking>,
 }
 
-/// Transient or real, and whether the current frame stored it.
+/// Transient or real, whether the frame stored it, whether it holds contents
+/// from before, whether the frame needed a real image, and the frames
+/// in a row that did not.
 #[derive(Default)]
 pub(super) struct DepthBacking {
     image: Option<adv_gpu::Image>,
     stored: bool,
+    kept: bool,
+    needed: bool,
+    idle: u32,
+    pub(super) tracked: bool,
 }
+/// Frames that keep an unneeded real depth image. A driver takes milliseconds
+/// to allocate one, so a target whose use alternates keeps its image.
+pub(super) const DEPTH_IDLE_FRAMES: u32 = 120;
 
 use super::resources::Storage;
 use super::{Depth, Image};
@@ -226,6 +236,10 @@ impl SwapBacking {
         raw(self.current.as_ref().unwrap())
     }
 
+    pub(super) fn front(&self) -> &adv_gpu::Image {
+        self.front.as_ref().unwrap()
+    }
+
     pub fn take_present(&mut self) -> SwapImage {
         self.current.take().unwrap()
     }
@@ -233,6 +247,7 @@ impl SwapBacking {
     pub fn presented(&mut self, image: &SwapImage, damage: &Region, serial: u64) {
         // Keep the latest allocation alive as the source of age repair. A
         // presentable lease itself goes to the compositor, never to this clone.
+        self.front = Some(raw(image).clone());
         self.previous = Some(SwapImage::Private(raw(image).clone()));
         if let SwapImage::Private(image) = image {
             self.spare = self.private.replace(image.clone());
@@ -288,10 +303,7 @@ impl DepthBacking {
         });
         // A pass over part of a real image keeps the contents outside it.
         let (width, height) = depth.0.size;
-        let keeps = self
-            .image
-            .as_ref()
-            .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT))
+        let keeps = self.kept
             && plans
                 .iter()
                 .any(|p| p.area.x != 0 || p.area.y != 0 || p.area.w < width || p.area.h < height);
@@ -300,7 +312,7 @@ impl DepthBacking {
         if self
             .image
             .as_ref()
-            .is_none_or(|image| image.desc().usage.contains(Usage::TRANSIENT) == real)
+            .is_none_or(|image| real && image.desc().usage.contains(Usage::TRANSIENT))
         {
             let usage = Usage::DEPTH_STENCIL
                 | if real {
@@ -315,11 +327,15 @@ impl DepthBacking {
             ))?);
         }
         self.stored |= stores;
+        self.kept |= stores;
+        self.needed |= real;
         Ok(self.image.as_ref().unwrap().clone())
     }
 
-    pub fn end_frame(&mut self) {
-        if !self.stored
+    /// Keep aging unneeded allocations even after the last attachment.
+    pub fn end_frame(&mut self) -> bool {
+        self.idle = if self.needed { 0 } else { self.idle + 1 };
+        if self.idle >= DEPTH_IDLE_FRAMES
             && self
                 .image
                 .as_ref()
@@ -327,11 +343,21 @@ impl DepthBacking {
         {
             self.image = None;
         }
+        // A frame that attached the image without storing ended its contents.
+        self.kept = self.stored;
         self.stored = false;
+        self.needed = false;
+        self.tracked = !self.kept
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT));
+        self.tracked
     }
 
+    /// The contents end; the image stays for the frames after.
     pub fn discard(&mut self) {
-        self.image = None;
+        self.kept = false;
         self.stored = false;
     }
 }
@@ -419,6 +445,30 @@ mod tests {
                 .as_ref()
                 .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT))
         );
+
+        // Frames that load without storing, or do neither, reuse the image
+        // until it has been unneeded for a while.
+        let mut passes = [pass(rect(0, 0, 8, 8), Store::DontCare)];
+        let transient = |backing: &DepthBacking| {
+            backing
+                .image
+                .as_ref()
+                .map(|image| image.desc().usage.contains(Usage::TRANSIENT))
+        };
+        for load in [Load::Load, Load::Clear(1.), Load::Load] {
+            passes[0].depth.0 = load;
+            backing.attachment(&depth, &device, &passes).unwrap();
+            assert_eq!(transient(&backing), Some(false));
+            backing.end_frame();
+        }
+        passes[0].depth.0 = Load::Clear(1.);
+        for _ in 0..DEPTH_IDLE_FRAMES {
+            backing.attachment(&depth, &device, &passes).unwrap();
+            assert_eq!(transient(&backing), Some(false));
+            backing.end_frame();
+        }
+        backing.attachment(&depth, &device, &passes).unwrap();
+        assert_eq!(transient(&backing), Some(true));
     }
 
     fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {

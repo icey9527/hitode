@@ -8,6 +8,7 @@ use adv_abi::types::{
 };
 use adv_device::gpu::Gpu;
 
+const SOFTWARE_ADAPTER: bool = !cfg!(any(target_vendor = "apple", target_os = "android"));
 const CODE_BYTES: u32 = 0x420000;
 const DESCRIPTOR: u32 = DATA + 0x700;
 const INIT: u32 = DATA + 0x800;
@@ -106,7 +107,7 @@ fn update_dynamic<T: Pod>(
 #[test]
 fn windows_fill_and_sampling_rows_through_guest_vtables() {
     let mut machine = machine();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     machine.cpu.map(CODE_BYTES, 4096, Prot::RW).unwrap();
     let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
@@ -277,6 +278,44 @@ fn windows_fill_and_sampling_rows_through_guest_vtables() {
         18,
         &[0, 1, ARRAY, ARRAY + 4, ARRAY + 8],
     );
+    // spec: GFX-REC-7
+    #[cfg(feature = "d3d9-counters")]
+    {
+        write_value(
+            &mut machine,
+            DESCRIPTOR,
+            D3D11_BUFFER_DESC {
+                ByteWidth: 8,
+                BindFlags: Bind::INDEX,
+                ..Default::default()
+            },
+        );
+        write_value(&mut machine, ARRAY + 32, [5u16, 0, 1, 2]);
+        write_value(
+            &mut machine,
+            INIT,
+            D3D11_SUBRESOURCE_DATA {
+                pSysMem: ARRAY + 32,
+                ..Default::default()
+            },
+        );
+        let index = create_object(&mut machine, device, 3, &[DESCRIPTOR, INIT]);
+        assert_eq!(method(&mut machine, context, 19, &[index, 57, 0]), 0);
+        let uploaded = |m: &Machine<JitCpu>| gpu::capture_counters(&m.ext).unwrap().ring_bytes;
+        let before = uploaded(&machine);
+        assert_eq!(method(&mut machine, context, 12, &[3, 1, 1]), 0);
+        assert_eq!(uploaded(&machine) - before, 3 * 24);
+        write_value(&mut machine, ARRAY + 32, [0u16, 2, 3, 4]);
+        assert_eq!(
+            method(&mut machine, context, 48, &[index, 0, 0, ARRAY + 32, 0, 0]),
+            0
+        );
+        let before = uploaded(&machine);
+        assert_eq!(method(&mut machine, context, 12, &[3, 1, 1]), 0);
+        // A write leaves the full binding after the one-vertex offset.
+        assert_eq!(uploaded(&machine) - before, 6 * 24);
+        write_value(&mut machine, DESCRIPTOR, [0.0f32; 4]);
+    }
     for (format, offset) in [(57, 2), (42, 4)] {
         let indices = [0u32, 0, 1, 2, 3, 4, 5, 6];
         let index = buffer(&mut machine, device, Bind::INDEX, 32);
@@ -745,8 +784,8 @@ fn guest_swap_chain_presents_the_back_buffer_and_resizes_after_release() {
     let mut machine = machine();
     let (presenter, frames) = CapturePresenter::new();
     let (hardware, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
-        software: !cfg!(target_vendor = "apple"),
-        validation: true,
+        software: SOFTWARE_ADAPTER,
+        validation: !cfg!(target_os = "android"),
         ..Default::default()
     })
     .unwrap();
@@ -1018,7 +1057,7 @@ fn destroyed_render_targets_leave_no_recorded_history() {
 #[test]
 fn guest_staging_write_uploads_before_the_recorded_copy() {
     let mut machine = machine();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
     let target = texture(&mut machine, device, 0, Bind::RENDER_TARGET, 0, 0, 2);
@@ -1060,7 +1099,7 @@ fn guest_staging_write_uploads_before_the_recorded_copy() {
 #[test]
 fn gpu_copies_preserve_dynamic_buffer_bytes_across_no_overwrite() {
     let mut machine = machine();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
     write_value(
@@ -1174,7 +1213,7 @@ fn gpu_copies_preserve_dynamic_buffer_bytes_across_no_overwrite() {
 #[test]
 fn gpu_copies_preserve_dynamic_texture_bytes_across_discard() {
     let mut machine = machine();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
     let pixels = [11u32, 22, 33, 44, 55, 66, 77, 88];
@@ -1276,7 +1315,7 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
     use crate::interop::MemoryDc;
 
     let mut machine = machine();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     configure_surface_dc(
         &mut machine,
@@ -1369,7 +1408,7 @@ fn alt_enter_respects_window_association_and_toggles_exclusive_mode() {
         },
     )
     .unwrap();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     configure_swap_chains(
         &mut machine,
@@ -1469,8 +1508,8 @@ fn presented_device_with(
 ) -> (u32, u32, u32) {
     use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_DESC};
     let (hardware, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
-        software: !cfg!(target_vendor = "apple"),
-        validation: true,
+        software: SOFTWARE_ADAPTER,
+        validation: !cfg!(target_os = "android"),
         disable,
         ..Default::default()
     })
@@ -2148,7 +2187,7 @@ fn guest_win32_factory_creates_a_windowless_composition_chain() {
 #[test]
 fn batched_download_preserves_multiple_disjoint_dirty_rects() {
     let mut machine = machine();
-    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
     let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
 

@@ -1,5 +1,7 @@
 import { t } from "./i18n.svelte";
-import { call, inTauri } from "./bridge";
+import { call, inTauri, libraryOnly } from "./bridge";
+import { prefs } from "./prefs.svelte";
+import { prepareCover, type CoverDraft } from "./cover-art";
 import {
   addToLibrary,
   CODEPAGES,
@@ -13,7 +15,8 @@ import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type Novel, type ScanFound } from "./host";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
-import { copyExternalFolder, storageSize, takeCopyableUri, type FolderPickOptions } from "./storage";
+import { network } from "./network.svelte";
+import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
 
 // UI state of the three adding flows, shared by the desktop and phone pages.
 // Construct each class during component initialisation: they own effects.
@@ -276,11 +279,15 @@ export class ImportPick {
   title = $state("");
   /** The VNDB work the user chose; none links nothing. */
   vndb = $state<Novel | null>(null);
+  cover = $state.raw<CoverDraft | null>(null);
   /** Why linking the chosen work failed after the game was added. */
   linkError = $state("");
   adding = $state(false);
-  /** Library id once added; the button then starts the game. */
+  /** Library id once added. */
   addedId = $state<string | null>(null);
+  /** A new network copy that no library entry uses yet. */
+  #unused: string | null = null;
+  #left = false;
 
   readonly exes = $derived<ExeRow[]>(
     (this.inspection?.exes ?? []).map((e) => ({
@@ -292,6 +299,9 @@ export class ImportPick {
   );
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
+  readonly addLabel = $derived(this.adding ? t("正在添加…")
+    : this.addedId && !libraryOnly ? t("开始游戏")
+    : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看") : t("添加到游戏库"));
   /** No program that can run: the "没找到程序" state. */
   readonly noExe = $derived(this.phase === "ready" && !this.exes.some((e) => !e.disabled));
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
@@ -299,8 +309,17 @@ export class ImportPick {
   readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.addedId && !this.adding);
 
   constructor() {
-    $effect(() => () => this.#picker.abort());
+    $effect(() => () => {
+      this.#picker.abort();
+      this.#left = true;
+      if (!this.adding) this.#discard();
+    });
     void this.pick();
+  }
+
+  #discard(): void {
+    if (this.#unused) void network.discard(this.#unused);
+    this.#unused = null;
   }
 
   /** Opens the folder picker; cancelling it the first time leaves the screen. */
@@ -312,7 +331,8 @@ export class ImportPick {
     const first = this.inspection === null;
     this.phase = "picking";
     try {
-      const folder = await pickFolder(copyOptions(controller.signal, (status) => (this.copyStatus = status)));
+      const fromNetwork = takeNetworkFolder();
+      const folder = fromNetwork ?? await pickFolder(copyOptions(controller.signal, (status) => (this.copyStatus = status)));
       const copyable = takeCopyableUri();
       if (controller.signal.aborted) return;
       this.copyStatus = "";
@@ -321,6 +341,8 @@ export class ImportPick {
         else this.phase = "ready";
         return;
       }
+      this.#discard();
+      this.#unused = fromNetwork;
       this.phase = "reading";
       const inspection = inTauri ? await libraryInspect(folder) : fakeInspection();
       if (!inspection) throw new Error(t("读不到这个文件夹"));
@@ -360,12 +382,14 @@ export class ImportPick {
       const customTitle = this.title.trim() !== "" && this.title !== this.inspection?.title ? this.title : null;
       const previousEnc = this.enc;
       const previousVndb = this.vndb;
+      const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
       const sameExe = previousExe ? inspection.exes.findIndex((e) => e.arch !== "x64" && e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
       this.vndb = previousVndb;
+      this.cover = previousCover;
     } catch (error) {
       if (controller.signal.aborted) return;
       this.error = String(error);
@@ -378,6 +402,7 @@ export class ImportPick {
     this.copyableUri = copyable;
     this.title = inspection.title;
     this.vndb = null;
+    this.cover = null;
     this.addedId = null;
     const usable = inspection.exes.findIndex((e) => e.arch !== "x64");
     const suggested = inspection.suggested;
@@ -407,18 +432,25 @@ export class ImportPick {
   setTitle(v: string): void {
     this.#edit(() => (this.title = v));
   }
+  setCover(draft: CoverDraft | null): void {
+    this.linkError = "";
+    this.#edit(() => (this.cover = draft));
+  }
   setVndb(v: Novel | null): void {
+    this.linkError = "";
+    if (v?.id !== this.vndb?.id) this.cover = null;
     this.#edit(() => (this.vndb = v));
   }
 
-  /** Adds to the library; once added, starts the game instead. A program already added opens its entry. */
+  /** Start a newly added game where supported, otherwise show its library entry. */
   async add(): Promise<void> {
-    if (this.addedId) {
+    if (this.addedId && !libraryOnly) {
       nav.replace({ name: "launch", gameId: this.addedId });
       return;
     }
-    if (this.chosenInLibrary !== null) {
-      library.focus = this.chosenInLibrary;
+    const entry = this.addedId ?? this.chosenInLibrary;
+    if (entry !== null) {
+      library.focus = entry;
       nav.home();
       return;
     }
@@ -429,26 +461,46 @@ export class ImportPick {
     this.linkError = "";
     try {
       const title = this.title.trim();
+      const vn = this.vndb;
+      let custom = null;
+      if (vn && this.cover) {
+        try {
+          custom = await prepareCover(vn, this.cover);
+        } catch (error) {
+          this.linkError = String(error);
+          return;
+        }
+      }
       if (inTauri) {
         const added = await libraryAdd(inspection.folder, exe.name, CODEPAGES[this.enc], title);
-        if (added) this.addedId = library.put(added).id;
+        if (added) {
+          this.addedId = library.put(added).id;
+          this.#unused = null;
+        }
         // The game stays added if its metadata cannot be fetched.
-        if (added && this.vndb) {
+        if (added && vn) {
           try {
-            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: this.vndb.id, title }, null);
+            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
             if (linked) library.put(linked);
           } catch (error) {
             this.linkError = String(error);
           }
         }
       } else {
-        this.addedId = addToLibrary(title, this.enc, inspection.folder);
+        this.addedId = addToLibrary(title, this.enc, inspection.folder, vn, exe.name);
+        const added = library.get(this.addedId);
+        if (added && custom) {
+          added.customCover = custom.data;
+          added.coverUrl = custom.data;
+          added.nsfw ||= custom.adult;
+        }
       }
     } catch (error) {
       this.error = String(error);
       this.phase = "error";
     } finally {
       this.adding = false;
+      if (this.#left) this.#discard();
     }
   }
 }

@@ -18,8 +18,9 @@ struct BlendKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct SpirvRemapKey {
     entry_index: u32,
-    heap: bool,
     layout: Option<binding::PushLayout>,
+    /// Pipeline-wide order. A different partner stage can shift this entry's bindings.
+    dense: Vec<(u32, u32)>,
     storage_window: Vec<u32>,
     video_set: Option<u32>,
     blend: Option<BlendKey>,
@@ -98,10 +99,9 @@ struct ShaderCore {
     /// points of one stage, so lowered IR never shares a module.
     modules: Vec<vk::ShaderModule>,
     entries: Vec<(CString, Stage)>,
-    /// By entry point and storage slot: the outer array's stride, and whether
-    /// struct members precede it.
-    storage_strides: Vec<HashMap<u32, (u32, bool)>>,
-    storage_atomics: bool,
+    /// Outer array layout by entry point and storage slot.
+    storage_strides: Vec<HashMap<u32, binding::StorageLayout>>,
+    requires_storage_sets: bool,
     compact: bool,
     pipeline: Option<PipelineShader>,
 }
@@ -132,9 +132,9 @@ impl Shader {
     pub(super) fn stage<'a>(
         &'a self,
         entry: &'a Entry,
-        layout: &binding::PushLayout,
+        layout: Option<&binding::PushLayout>,
         video_set: Option<u32>,
-        heap: bool,
+        dense: &[Binding],
         storage_window: &[u32],
         blend: Option<crate::shader::blend::AttachmentBlend<'_>>,
     ) -> Result<ShaderStage<'a>> {
@@ -145,18 +145,18 @@ impl Shader {
                     "group 4 requires a video pool pipeline".into(),
                 ));
             }
+            let heap = layout.is_some();
             let blend = blend.filter(|_| entry.stage == Stage::Fragment);
             let cache_key = SpirvCacheKey {
                 shader_id: self.0.identity,
                 remap: SpirvRemapKey {
                     entry_index: entry.index,
-                    heap,
-                    layout: heap.then(|| layout.clone()),
-                    storage_window: if heap {
-                        Vec::new()
-                    } else {
-                        storage_window.to_vec()
-                    },
+                    layout: layout.cloned(),
+                    dense: dense
+                        .iter()
+                        .map(|b| (binding::group(b.kind), b.slot))
+                        .collect(),
+                    storage_window: storage_window.to_vec(),
                     video_set: has_video.then(|| video_set.unwrap()),
                     blend: blend.map(|b| BlendKey {
                         colors: b.colors.to_vec(),
@@ -174,19 +174,20 @@ impl Shader {
                 cached
             } else {
                 let mut module = shader.module.clone();
-                if heap {
+                if let Some(layout) = layout {
                     let patches = rewrite_heap(
                         &mut module,
                         self.0.context.caps.limits.push_constant_bytes / 4,
                         self.0.context.caps.limits.max_uniform_buffers,
                         self.0.context.heap.as_ref().unwrap().counts,
+                        layout,
                     )?;
                     for patch in &patches {
                         let field = layout.field(patch.binding.0, patch.binding.1);
                         let value = field.map_or(0, |field| match patch.part {
                             Part::Word => field.word,
                             Part::Shift => field.shift,
-                            Part::Offset => field.offset.unwrap(),
+                            Part::Offset => field.storage.map_or(0, |(word, _)| word),
                         });
                         module.global_expressions[patch.init] =
                             E::Literal(naga::Literal::U32(value));
@@ -195,7 +196,7 @@ impl Shader {
                     if !storage_window.is_empty() {
                         rewrite_storage_window(&mut module, storage_window);
                     }
-                    rewrite_bindings(&mut module);
+                    rewrite_bindings(&mut module, &cache_key.remap.dense);
                 }
                 for &global in &shader.video {
                     module.global_variables[global]
@@ -245,15 +246,12 @@ impl Shader {
                 words
             };
             (
-                self.0.context.result_in(
-                    unsafe {
-                        self.0.context.device.create_shader_module(
-                            &vk::ShaderModuleCreateInfo::default().code(&words),
-                            None,
-                        )
-                    },
-                    "shader module",
-                )?,
+                self.0.context.result("shader module", unsafe {
+                    self.0.context.device.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                        None,
+                    )
+                })?,
                 true,
             )
         } else {
@@ -267,7 +265,7 @@ impl Shader {
             temporary,
         })
     }
-    pub(super) fn storage_strides(&self, index: u32) -> &HashMap<u32, (u32, bool)> {
+    pub(super) fn storage_strides(&self, index: u32) -> &HashMap<u32, binding::StorageLayout> {
         &self.0.storage_strides[index as usize]
     }
     pub(super) fn compact(&self) -> bool {
@@ -287,8 +285,8 @@ impl Shader {
         })
     }
 
-    pub(super) fn storage_atomics(&self) -> bool {
-        self.0.storage_atomics
+    pub(super) fn requires_storage_sets(&self) -> bool {
+        self.0.requires_storage_sets
     }
 }
 pub(super) struct ShaderStage<'a> {
@@ -368,6 +366,8 @@ fn lower(
     options.flags |= naga::back::spv::WriterFlags::FORCE_POINT_SIZE;
     let mut words = naga::back::spv::write_vec(module, &info, &options, entry)
         .map_err(|e| Error::Compile(format!("SPIR-V lowering: {e}")))?;
+    crate::shader::compile::fold_constant_lanes(&mut words);
+    crate::shader::compile::clip_distance_block(&mut words);
     crate::shader::compile::legalize(&mut words, ieee_f32);
     Ok(words)
 }
@@ -377,7 +377,7 @@ struct StorageShape {
     stride: u32,
     path: Option<Vec<u32>>,
     /// Members precede the outer array, so a binding offset cannot apply.
-    header: bool,
+    header: u32,
 }
 fn storage_shape(
     module: &naga::Module,
@@ -404,13 +404,13 @@ fn storage_shape(
         StorageShape {
             stride,
             path: Some(path),
-            header: at != 0,
+            header: at,
         }
     } else {
         StorageShape {
             stride: layouter[ty].alignment.round_up(layouter[ty].size),
             path: None,
-            header: false,
+            header: 0,
         }
     }
 }
@@ -423,16 +423,24 @@ fn validate(
         .map_err(|e| Error::Compile(format!("shader validation: {e:?}")))
 }
 
-fn storage_atomics(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
+fn requires_storage_sets(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
     let accesses = |function: &naga::Function, info: &naga::valid::FunctionInfo| {
         function.expressions.iter().any(|(handle, _)| {
-            matches!(
-                info[handle].ty.inner_with(&module.types),
+            match info[handle].ty.inner_with(&module.types) {
                 TypeInner::Pointer {
                     base,
                     space: naga::AddressSpace::Storage { .. },
-                } if matches!(module.types[*base].inner, TypeInner::Atomic(_))
-            )
+                } => matches!(module.types[*base].inner, TypeInner::Atomic(_)),
+                // Adreno rejects heap-indexed stores to a single vector lane.
+                // Naga uses ValuePointer for a component and Pointer for an
+                // array element, so scalar arrays and whole vectors stay on the heap.
+                TypeInner::ValuePointer {
+                    size: None,
+                    space: naga::AddressSpace::Storage { access },
+                    ..
+                } => access.contains(naga::StorageAccess::STORE),
+                _ => false,
+            }
         })
     };
     module.functions.iter().any(|(h, f)| accesses(f, &info[h]))
@@ -443,12 +451,185 @@ fn storage_atomics(module: &naga::Module, info: &naga::valid::ModuleInfo) -> boo
             .any(|(i, e)| accesses(&e.function, info.get_entry_point(i)))
 }
 
-fn rewrite_bindings(module: &mut naga::Module) {
+/// Load storage aggregates member by member and vector lanes through their whole
+/// vector. Adreno's compiler rejects some heap-indexed loads of a structure
+/// passed to a function and of single lanes; these shapes keep both on the heap.
+/// Only members in use are loaded.
+fn split_storage_loads(module: &mut naga::Module, info: &naga::valid::ModuleInfo) {
+    let types = &module.types;
+    for (handle, function) in module.functions.iter_mut() {
+        split_function_loads(function, &info[handle], types);
+    }
+    for (index, entry) in module.entry_points.iter_mut().enumerate() {
+        split_function_loads(&mut entry.function, info.get_entry_point(index), types);
+    }
+}
+
+fn split_function_loads(
+    function: &mut naga::Function,
+    info: &naga::valid::FunctionInfo,
+    types: &naga::UniqueArena<Type>,
+) {
+    enum Split {
+        /// The members read, or all of them when the value is used whole.
+        Aggregate(Handle<Type>, Vec<Option<H>>),
+        Lane,
+    }
+    let mut splits = HashMap::new();
+    for (handle, expr) in function.expressions.iter() {
+        let E::Load { pointer } = *expr else {
+            continue;
+        };
+        match *info[pointer].ty.inner_with(types) {
+            TypeInner::Pointer {
+                base,
+                space: naga::AddressSpace::Storage { .. },
+            } => {
+                if let Some(members) = members(types, base) {
+                    splits.insert(handle, Split::Aggregate(base, vec![None; members.len()]));
+                }
+            }
+            TypeInner::ValuePointer {
+                size: None,
+                space: naga::AddressSpace::Storage { .. },
+                ..
+            } => {
+                splits.insert(handle, Split::Lane);
+            }
+            _ => {}
+        }
+    }
+    if splits.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut function.expressions);
+    let arena = &mut function.expressions;
+    let mut reads: HashMap<H, (usize, Vec<bool>)> = HashMap::new();
+    for (_, expr) in old.iter() {
+        if let E::AccessIndex { base, index } = *expr
+            && let Some(Split::Aggregate(_, unread)) = splits.get(&base)
+        {
+            let (count, read) = reads
+                .entry(base)
+                .or_insert_with(|| (0, vec![false; unread.len()]));
+            *count += 1;
+            read[index as usize] = true;
+        }
+    }
+    // Placeholders for unread members must stay outside the remapped Emit ranges.
+    for (handle, split) in &mut splits {
+        if let Split::Aggregate(ty, unread) = split
+            && let Some((count, read)) = reads.get(handle)
+            && *count == info[*handle].ref_count
+        {
+            for ((unread, read), ty) in unread
+                .iter_mut()
+                .zip(read)
+                .zip(members(types, *ty).unwrap())
+            {
+                *unread = (!read).then(|| arena.append(E::ZeroValue(ty), Span::UNDEFINED));
+            }
+        }
+    }
+    let mut map = Vec::with_capacity(old.len());
+    let mut starts = Vec::with_capacity(old.len());
+    for (handle, original) in old.iter() {
+        starts.push(arena.len() as u32);
+        let mut expr = original.clone();
+        map_expression(&mut expr, &map);
+        let value = match (splits.get(&handle), original) {
+            (Some(Split::Aggregate(ty, unread)), &E::Load { pointer }) => {
+                load_members(arena, types, map[pointer.index()], *ty, unread)
+            }
+            (Some(Split::Lane), &E::Load { pointer }) => {
+                let mut lane = old[pointer].clone();
+                map_expression(&mut lane, &map);
+                match &mut lane {
+                    E::Access { base, .. } | E::AccessIndex { base, .. } => {
+                        *base = arena.append(E::Load { pointer: *base }, Span::UNDEFINED);
+                        expr = lane;
+                    }
+                    // A lane pointer from elsewhere has no known vector.
+                    _ => {}
+                }
+                arena.append(expr, Span::UNDEFINED)
+            }
+            _ => arena.append(expr, Span::UNDEFINED),
+        };
+        map.push(value);
+    }
+    for (_, local) in function.local_variables.iter_mut() {
+        if let Some(init) = &mut local.init {
+            *init = map[init.index()];
+        }
+    }
+    function.named_expressions.clear();
+    map_block(&mut function.body, &map, &starts, arena);
+}
+
+fn members(types: &naga::UniqueArena<Type>, ty: Handle<Type>) -> Option<Vec<Handle<Type>>> {
+    // Bound the whole expansion, including nested arrays, by the aggregate's
+    // validated byte layout. Large values keep the original storage load.
+    const MAX_SPLIT_BYTES: u32 = 4096;
+    match &types[ty].inner {
+        TypeInner::Struct { members, span } if *span <= MAX_SPLIT_BYTES => {
+            Some(members.iter().map(|m| m.ty).collect())
+        }
+        TypeInner::Array {
+            base,
+            size: naga::ArraySize::Constant(count),
+            stride,
+        } if count.get().saturating_mul(*stride) <= MAX_SPLIT_BYTES => {
+            Some(vec![*base; count.get() as usize])
+        }
+        _ => None,
+    }
+}
+
+fn load_members(
+    arena: &mut naga::Arena<E>,
+    types: &naga::UniqueArena<Type>,
+    pointer: H,
+    ty: Handle<Type>,
+    unread: &[Option<H>],
+) -> H {
+    let members = members(types, ty).unwrap();
+    let mut components = Vec::with_capacity(members.len());
+    for (index, member) in members.into_iter().enumerate() {
+        if let Some(&Some(placeholder)) = unread.get(index) {
+            components.push(placeholder);
+            continue;
+        }
+        let pointer = arena.append(
+            E::AccessIndex {
+                base: pointer,
+                index: index as u32,
+            },
+            Span::UNDEFINED,
+        );
+        components.push(if self::members(types, member).is_some() {
+            load_members(arena, types, pointer, member, &[])
+        } else {
+            arena.append(E::Load { pointer }, Span::UNDEFINED)
+        });
+    }
+    arena.append(E::Compose { ty, components }, Span::UNDEFINED)
+}
+
+fn rewrite_bindings(module: &mut naga::Module, dense: &[(u32, u32)]) {
     for (_, global) in module.global_variables.iter_mut() {
         if let Some(binding) = &mut global.binding
             && binding.group != 4
         {
-            binding.binding = binding.binding * 4 + binding.group;
+            binding.binding = if dense.is_empty() {
+                binding.binding * 4 + binding.group
+            } else {
+                let Ok(index) = dense.binary_search(&(binding.group, binding.binding)) else {
+                    // Storage packing leaves the original globals unused until compaction.
+                    continue;
+                };
+                index as u32
+            };
             binding.group = 0;
         }
     }
@@ -470,7 +651,7 @@ impl Device {
             }
         };
         let info = validate(&module, naga::valid::ValidationFlags::all())?;
-        let storage_atomics = storage_atomics(&module, &info);
+        let requires_storage_sets = requires_storage_sets(&module, &info);
         let entries: Vec<_> = module
             .entry_points
             .iter()
@@ -521,8 +702,17 @@ impl Device {
                 if matches!(global.space, naga::AddressSpace::Storage { .. }) {
                     let shape = storage_shape(&module, global.ty, &layouter);
                     for (index, strides) in storage_strides.iter_mut().enumerate() {
-                        if !info.get_entry_point(index)[handle].is_empty() {
-                            strides.insert(binding.binding, (shape.stride, shape.header));
+                        let usage = info.get_entry_point(index)[handle];
+                        if !usage.is_empty() {
+                            strides.insert(
+                                binding.binding,
+                                binding::StorageLayout {
+                                    stride: shape.stride,
+                                    header: shape.header,
+                                    query_length: compact
+                                        && usage.contains(naga::valid::GlobalUse::QUERY),
+                                },
+                            );
                         }
                     }
                 }
@@ -543,8 +733,11 @@ impl Device {
         // Heap and video shaders lower per pipeline, from the module kept here.
         let per_pipeline =
             !already_lowered && (compact || self.0.heap.is_some() || !video.is_empty());
+        if per_pipeline && self.0.heap.is_some() {
+            split_storage_loads(&mut module, &info);
+        }
         if !already_lowered && !per_pipeline {
-            rewrite_bindings(&mut module);
+            rewrite_bindings(&mut module, &[]);
         }
         let lowered: Vec<Vec<u32>> = if already_lowered {
             let mut words = precompiled.unwrap().to_vec();
@@ -574,13 +767,13 @@ impl Device {
             modules: Vec::with_capacity(lowered.len()),
             entries,
             storage_strides,
-            storage_atomics,
+            requires_storage_sets,
             compact,
             pipeline: per_pipeline.then_some(PipelineShader { module, video }),
         };
         // Dropping `core` on an error destroys the modules created so far.
         for words in &lowered {
-            core.modules.push(self.0.result(unsafe {
+            core.modules.push(self.0.result("shader module", unsafe {
                 self.0
                     .device
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
@@ -725,6 +918,7 @@ fn rewrite_heap(
     words: u32,
     uniforms: u32,
     counts: [u32; 4],
+    layout: &binding::PushLayout,
 ) -> Result<Vec<Patch>> {
     let mut patches = Vec::new();
     let mut layouter = naga::proc::Layouter::default();
@@ -921,6 +1115,12 @@ fn rewrite_heap(
                 word,
                 shift,
                 offset,
+                length: layout.field(group, slot).and_then(|field| {
+                    field
+                        .storage
+                        .filter(|(_, s)| s.query_length)
+                        .map(|(word, _)| word + 1)
+                }),
                 mask: if counts[binding.binding as usize] <= 65536 {
                     65535
                 } else {
@@ -945,6 +1145,7 @@ struct Global {
     word: Handle<naga::Constant>,
     shift: Handle<naga::Constant>,
     offset: Option<Handle<naga::Constant>>,
+    length: Option<u32>,
     mask: u32,
     wrapped: bool,
     shape: Option<StorageShape>,
@@ -957,6 +1158,7 @@ fn rewrite_function(
     let old = std::mem::take(&mut function.expressions);
     let mut replacements = HashMap::new();
     let mut offsets = HashMap::new();
+    let mut lengths = HashMap::new();
     let mut prefix = naga::Block::new();
     for (_, expr) in old.iter() {
         let E::GlobalVariable(global) = *expr else {
@@ -1028,6 +1230,16 @@ fn rewrite_function(
             );
             let offset = arena.append(E::Load { pointer }, Span::UNDEFINED);
             offsets.insert(global, offset);
+            if let Some(index) = resource.length {
+                let pointer = arena.append(
+                    E::AccessIndex {
+                        base: member,
+                        index,
+                    },
+                    Span::UNDEFINED,
+                );
+                lengths.insert(global, pointer);
+            }
             if resource.shape.as_ref().unwrap().path.is_none() {
                 access = arena.append(
                     E::Access {
@@ -1112,6 +1324,12 @@ fn rewrite_function(
                     base: map[base.index()],
                     index,
                 };
+            }
+            E::ArrayLength(base)
+                if let Some(&pointer) = arrays.get(&base).and_then(|g| lengths.get(g)) =>
+            {
+                // The heap descriptor spans the allocation, not the bound window.
+                expr = E::Load { pointer };
             }
             E::ArrayLength(base) if arrays.contains_key(&base) => {
                 let length = function.expressions.append(expr, Span::UNDEFINED);
@@ -1456,7 +1674,8 @@ mod video_tests {
                     })
                     .collect();
                 if heap {
-                    rewrite_heap(&mut module, 32, 4, [16; 4]).unwrap();
+                    rewrite_heap(&mut module, 32, 4, [16; 4], &binding::PushLayout::default())
+                        .unwrap();
                 } else {
                     for (_, global) in module.global_variables.iter_mut() {
                         if let Some(binding) = &mut global.binding
@@ -1537,8 +1756,8 @@ mod video_tests {
             shader_id: id,
             remap: SpirvRemapKey {
                 entry_index: 0,
-                heap: true,
                 layout: Some(binding::PushLayout::default()),
+                dense: Vec::new(),
                 storage_window: Vec::new(),
                 video_set: None,
                 blend: None,

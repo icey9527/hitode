@@ -4,9 +4,10 @@
 //! The prefix keeps Wine's state between runs. A new one starts from the
 //! installation's prefix template, what `wineboot --init` makes of an empty
 //! prefix. Its system32 links to the Wine installation's modules, as a prefix
-//! holds them. The program directory uses D: or the next letter free of optical
-//! mounts. A Host boots the prefix server once and keeps its volatile state
-//! between games. Game fonts are installed after wineboot has finished.
+//! holds them. Outside drive C:, the program directory appears as `Games` on
+//! D: or the next letter free of optical mounts. A Host boots the prefix server once
+//! and keeps its volatile state between games. Game fonts are installed
+//! after wineboot has finished.
 mod debug;
 mod files;
 mod fonts;
@@ -21,7 +22,7 @@ pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
 pub use adv_nt::exception::{
-    DispatchFailure, ExceptionCounts, LastUnsupported, Record, StubGaps, WINE_STUB,
+    DispatchFailure, ExceptionCounts, LastUnsupported, Postmortem, Record, StubGaps, WINE_STUB,
 };
 pub use adv_nt::identity::Images;
 pub use debug::{
@@ -112,6 +113,12 @@ pub struct SessionOptions {
     /// Host files the guest reads with these contents instead; the files
     /// themselves stay unchanged.
     pub replacements: Vec<(PathBuf, Vec<u8>)>,
+    /// Supplies the bytes of a game folder whose files are on a server.
+    pub network: Option<std::sync::Arc<adv_nt::file::network::Store>>,
+    /// The Windows its programs see (WINE-SES-4, WINE-SES-5).
+    pub profile: adv_nt::profile::Profile,
+    /// The SoundFont that plays MIDI; none plays the bundled bank.
+    pub sound_bank: Option<PathBuf>,
 }
 
 /// A program a session starts in place of its game: a tool in the program
@@ -172,6 +179,8 @@ pub struct ControlMetrics {
 
 pub struct Session {
     pub machine: Machine<Cpu>,
+    /// The original guest PID, independent of which window is in front.
+    pub main_process: u32,
     pub failed_process: Option<u32>,
     pub processes_spawned: u32,
     pub stub_gaps: Rc<RefCell<adv_nt::exception::StubGaps>>,
@@ -189,7 +198,7 @@ pub struct Session {
     shared: Shared,
     settings: Settings,
     fonts: fonts::Fonts,
-    regional: locale::RegionalState,
+    system: locale::SystemState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
     foreground: i32,
@@ -205,7 +214,7 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Err(error) = self
-            .regional
+            .system
             .restore(&self.shared, &mut self.machine.sys.clock)
         {
             eprintln!("{error}");
@@ -213,6 +222,8 @@ impl Drop for Session {
         if let Err(error) = self.fonts.restore(&mut self.machine) {
             eprintln!("{error}");
         }
+        // A player's SoundFont can be large; do not hold it between games.
+        adv_device::midi::set_bank(None);
     }
 }
 
@@ -223,6 +234,7 @@ struct Settings {
     prefix: PathBuf,
     drive: PathBuf,
     locale: u32,
+    profile: adv_nt::profile::Profile,
     fonts: String,
     debug: String,
     width: u32,
@@ -743,8 +755,10 @@ fn with_notices(machine: &Machine<Cpu>, deadline: Option<u64>) -> Option<u64> {
 }
 
 /// Take finished host work; true when it made progress, such as a
-/// completed readback or media event, that a waiting guest may observe.
+/// completed readback or media event, that a waiting guest may observe, or
+/// released a guest's wait, as an audio callback or notification does.
 fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
+    let released = machine.sys.released_waits();
     super::video::pump_reads(machine);
     let now = machine.sys.clock.now_us();
     machine
@@ -765,13 +779,14 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
     let video = adv_dx::dshow::pump_video(machine)?;
     machine.ext.insert(VideoDeadline(video));
     let media = adv_drv::media::pump(machine)?;
+    let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
     {
         let modern = adv_dx::d3d11::pump(machine)?;
-        adv_dx::d3d9::pump(machine).map(|gpu| gpu || modern || media)
+        adv_dx::d3d9::pump(machine).map(|gpu| gpu || modern || media || woke)
     }
     #[cfg(not(feature = "gpu"))]
-    Ok(media)
+    Ok(media || woke)
 }
 
 fn any_ready(machine: &Machine<Cpu>) -> bool {
@@ -825,6 +840,7 @@ impl Session {
         prepare: impl FnOnce(&mut Machine<Cpu>) -> Result<(), String>,
     ) -> Result<Session, String> {
         host.check(config)?;
+        adv_device::midi::set_bank(options.sound_bank.clone());
         let exe = config
             .exe
             .map(std::path::absolute)
@@ -847,6 +863,7 @@ impl Session {
         };
 
         let mut clock = adv_machine::Clock::real();
+        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
         let shared = host.connect(&config, &mut clock, &wake, prepared.mounts.clone())?;
         let lease = host::Lease(shared.clone());
         let socket = shared
@@ -905,6 +922,7 @@ impl Session {
             directory: &prepared.start,
             environment: ENVIRONMENT,
             locale: config.locale,
+            profile: &options.profile,
             debug: config.debug,
             stdin: input.or(nothing.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)),
             stdout: output.or(config.stdout),
@@ -927,14 +945,15 @@ impl Session {
             (connection, registered),
         )
         .map_err(|e| e.to_string())?;
-        let mut regional = locale::RegionalState::new(config.locale);
+        let mut system = locale::SystemState::new(config.locale, &options.profile);
         let configured = fonts
             .install(&mut machine)
             .and_then(|_| fonts.apply(&mut machine))
-            .and_then(|_| regional.apply(&mut machine))
+            .and_then(|_| system.apply(&mut machine))
+            .and_then(|_| system.apply_process(&mut machine, startup.image))
             .and_then(|_| super::xaudio2::activate(&mut machine, started.main));
         if let Err(error) = configured {
-            let _ = regional.restore(&shared, &mut machine.sys.clock);
+            let _ = system.restore(&shared, &mut machine.sys.clock);
             fonts.restore(&mut machine)?;
             return Err(error);
         }
@@ -958,6 +977,7 @@ impl Session {
             (None, None)
         };
         Ok(Session {
+            main_process: machine.sys.pid,
             machine,
             failed_process: None,
             processes_spawned: 1,
@@ -973,7 +993,7 @@ impl Session {
             audio,
             metrics: ControlMetrics::default(),
             fonts,
-            regional,
+            system,
             foreground: shared.id.get(),
             schedule_cursor: shared.id.get(),
             next_process: None,
@@ -990,6 +1010,7 @@ impl Session {
                 prefix: prefix.clone(),
                 drive: drive.clone(),
                 locale: config.locale,
+                profile: options.profile.clone(),
                 fonts: config.fonts.to_owned(),
                 debug: config.debug.to_owned(),
                 width: config.width,
@@ -1011,7 +1032,7 @@ impl Session {
     }
 
     /// Stop the host audio callback before suspending the family's clocks and PCM.
-    pub fn set_suspended(&mut self, suspended: bool) -> bool {
+    pub fn set_suspended(&mut self, suspended: bool) {
         let set = |machine: &mut Machine<Cpu>| {
             if suspended {
                 machine.sys.clock.pause();
@@ -1023,7 +1044,7 @@ impl Session {
         for machine in self.shared.driver.borrow_mut().parked.values_mut() {
             set(machine);
         }
-        self.audio.suspend(suspended)
+        self.audio.suspend(suspended);
     }
 
     fn run_family(&mut self, until: Instant, stop_frame: bool) -> Stop {
@@ -1128,9 +1149,7 @@ impl Session {
                     {
                         log::warn!("hot-patch slack: {error}");
                     }
-                    if !self.audio.remove_owner(self.machine.sys.pid) {
-                        return Stop::Failed("audio command limit".into());
-                    }
+                    self.audio.remove_owner(self.machine.sys.pid);
                     let shown = self.foreground == id && project::view(&self.machine.ext).top != 0;
                     let visible = self
                         .shared
@@ -1471,6 +1490,7 @@ impl Session {
                 directory: "",
                 environment: &[],
                 locale: c.locale,
+                profile: &c.profile,
                 debug: &c.debug,
                 stdin: None,
                 stdout: None,
@@ -1493,6 +1513,7 @@ impl Session {
                 (connection, registered),
             )
             .map_err(|e| e.to_string())?;
+            self.system.apply_process(&mut machine, startup.image)?;
             adv_nt::identity::note_ntdll(&mut machine, &c.dist.join(NTDLL), &c.ntdll);
             machine
                 .ext

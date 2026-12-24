@@ -311,6 +311,30 @@ struct CapturedIndex {
     vertices: Option<Range<u32>>,
 }
 
+fn indexed_vertices(bytes: &[u8], stride: usize, base_vertex: i32, strip: bool) -> Range<u32> {
+    let restart = if stride == 2 { 0xffff } else { u32::MAX };
+    let mut first = u32::MAX;
+    let mut last = 0;
+    for bytes in bytes.chunks_exact(stride) {
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        let index = u32::from_le_bytes(word);
+        if strip && index == restart {
+            continue;
+        }
+        let vertex = i64::from(index) + i64::from(base_vertex);
+        if let Ok(vertex) = u32::try_from(vertex) {
+            first = first.min(vertex);
+            last = last.max(vertex);
+        }
+    }
+    if first <= last {
+        first..last.saturating_add(1)
+    } else {
+        0..0
+    }
+}
+
 fn ensure_index(
     env: &mut Env<'_>,
     state: &Snapshot,
@@ -351,29 +375,9 @@ fn ensure_index(
         };
         // The upload window is an index source and read-only expansion input.
         let bytes = &unsafe { captured.bytes() }[..vertices.len() * stride as usize];
-        let restart = if stride == 2 { 0xffff } else { u32::MAX };
-        let mut first = u32::MAX;
-        let mut last = 0;
-        for bytes in bytes.chunks_exact(stride as usize) {
-            let mut word = [0; 4];
-            word[..bytes.len()].copy_from_slice(bytes);
-            let index = u32::from_le_bytes(word);
-            if strip && index == restart {
-                continue;
-            }
-            let vertex = i64::from(index) + i64::from(*base_vertex);
-            if let Ok(vertex) = u32::try_from(vertex) {
-                first = first.min(vertex);
-                last = last.max(vertex);
-            }
-        }
+        let fetched = indexed_vertices(bytes, stride as usize, *base_vertex, strip);
         *vertices = 0..vertices.len() as u32;
         let len = bytes.len() as u32;
-        let fetched = if first <= last {
-            first..last.saturating_add(1)
-        } else {
-            0..0
-        };
         return Ok(CapturedIndex {
             binding: (window.clone(), format),
             storage: window,
@@ -383,6 +387,30 @@ fn ensure_index(
         });
     }
     let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), capture)?;
+    // The native index binding stays on the GPU. Bound only dynamic
+    // vertex snapshots, using the bytes that originally populated it.
+    let vertices = if let DrawRange::Direct {
+        vertices,
+        base_vertex,
+        ..
+    } = args
+        && let Some(bytes) = context::owned(env, binding.buffer).unwrap().initial_data(0)
+        && state.ia.vertices.iter().any(|slot| {
+            slot.buffer != 0
+                && description(env, slot.buffer)
+                    .is_ok_and(|desc| captures_shadow(env, slot.buffer, desc))
+        }) {
+        let start = (binding.offset + vertices.start * stride) as usize;
+        let end = (binding.offset + vertices.end * stride) as usize;
+        Some(indexed_vertices(
+            &bytes[start..end],
+            stride as usize,
+            *base_vertex,
+            strip,
+        ))
+    } else {
+        None
+    };
     let (storage, offset) = match &window {
         BufferWindow::Native(native) => (
             BufferRange {
@@ -399,12 +427,52 @@ fn ensure_index(
         storage,
         offset,
         len: buffer.size() - binding.offset,
-        vertices: None,
+        vertices,
     })
 }
 
 fn captures_shadow(env: &Env<'_>, pointer: u32, desc: Resource) -> bool {
     desc.usage() == Usage::Dynamic && !context::owned(env, pointer).unwrap().dynamic_shadow_stale()
+}
+
+fn capture_shadow(
+    env: &Env<'_>,
+    pointer: u32,
+    resource: ResourceKey,
+    range: Range<u32>,
+) -> Result<CapturedWindow, Error> {
+    let shadow = context::owned(env, pointer).unwrap().shadow();
+    let revision = shadow.capture_revision();
+    let address = shadow.pointer() + range.start;
+    let size = range.end - range.start;
+    let key = (resource, range);
+    let mut cache = device_state(env)?.captures.borrow_mut();
+    let exec = env
+        .ext
+        .get::<State>()
+        .execution
+        .as_ref()
+        .ok_or(Error::Device)?;
+    let reused = cache
+        .get(&key)
+        .filter(|(version, _)| revision == Some(*version));
+    if let Some((_, window)) = reused {
+        #[cfg(feature = "d3d9-counters")]
+        exec.count_capture_reuse();
+        Ok(window.clone())
+    } else {
+        let window = exec.gpu.capture_window(size, |bytes| {
+            env.cpu
+                .read(address, bytes)
+                .map_err(|_| Error::InvalidArgument)
+        })?;
+        #[cfg(feature = "d3d9-counters")]
+        exec.count_capture_bytes(u64::from(size));
+        if let Some(revision) = revision {
+            cache.insert(key, (revision, window.clone()));
+        }
+        Ok(window)
+    }
 }
 
 fn capture_buffer(
@@ -418,41 +486,10 @@ fn capture_buffer(
         return Err(Error::InvalidArgument);
     };
     if captures_shadow(env, pointer, desc) {
-        let shadow = context::owned(env, pointer).unwrap().shadow();
-        let revision = shadow.capture_revision();
-        let address = shadow.pointer() + range.start;
-        let size = range.end - range.start;
-        let key = (key(env, pointer, 0), range);
-        let mut cache = device_state(env)?.captures.borrow_mut();
-        let exec = env
-            .ext
-            .get::<State>()
-            .execution
-            .as_ref()
-            .ok_or(Error::Device)?;
-        let reused = cache
-            .get(&key)
-            .filter(|(version, _)| revision == Some(*version));
-        let window = if let Some((_, window)) = reused {
-            #[cfg(feature = "d3d9-counters")]
-            exec.count_capture_reuse();
-            window.clone()
-        } else {
-            let window = exec.gpu.capture_window(size, |bytes| {
-                env.cpu
-                    .read(address, bytes)
-                    .map_err(|_| Error::InvalidArgument)
-            })?;
-            #[cfg(feature = "d3d9-counters")]
-            exec.count_capture_bytes(u64::from(size));
-            if let Some(revision) = revision {
-                cache.insert(key.clone(), (revision, window.clone()));
-            }
-            window
-        };
+        let window = capture_shadow(env, pointer, key(env, pointer, 0), range.clone())?;
         // IA captures are bound for GPU reads only.
         let bytes = unsafe { window.bytes() };
-        capture.record(pointer, &key.1, &bytes[..size as usize]);
+        capture.record(pointer, &range, &bytes[..range.len()]);
         return Ok(BufferWindow::Captured(window));
     }
     let Backing::Buffer(native) = backing(env, pointer, desc)? else {
@@ -502,32 +539,42 @@ fn capture_texture(
     texture: Texture,
 ) -> Result<Backing, Error> {
     let table = table(env);
-    let storage = table
-        .get_mut(&mut env.sys.objects, pointer)
-        .unwrap()
-        .mapping()
-        .unwrap();
+    let write = key(env, pointer, 0);
+    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+    let current = object.backing().unwrap().clone();
+    let storage = object.mapping().unwrap();
     let base = storage.pointer();
     let layout = storage.layout(0);
     let [width, height, depth] = texture.extent(0);
     let format = texture.format();
     let rows = height.div_ceil(u32::from(format.alignment[1]));
     let row = width.div_ceil(u32::from(format.alignment[0])) * u32::from(format.aligned_unit_bytes);
-    let mut bytes = vec![0; (row * rows * depth) as usize];
-    for (index, output) in bytes.chunks_mut(row as usize).enumerate() {
-        let index = index as u32;
-        let address = layout.slice(base, index / rows) + (index % rows) * layout.row_pitch();
-        env.cpu
-            .read(address, output)
-            .map_err(|_| Error::InvalidArgument)?;
+    // A discard map may rewrite identical texels. Include row padding in
+    // the identity so a pitched shadow needs no packing on a hit.
+    let shadow = env.cpu.shared_bytes(
+        layout.slice(base, 0),
+        (layout.depth_pitch() * depth) as usize,
+    );
+    let (identity, reuse) = storage.texture_capture(shadow);
+    if reuse {
+        storage.dynamic_uploaded(0, identity);
+        return Ok(current.unwrap());
     }
-    let current = table
-        .get_mut(&mut env.sys.objects, pointer)
-        .unwrap()
-        .backing()
-        .unwrap()
-        .clone();
-    let write = key(env, pointer, 0);
+
+    let mut packed;
+    let bytes = if let Some(bytes) = shadow.filter(|_| layout.row_pitch() == row) {
+        bytes
+    } else {
+        packed = vec![0; (row * rows * depth) as usize];
+        for (index, output) in packed.chunks_mut(row as usize).enumerate() {
+            let index = index as u32;
+            let address = layout.slice(base, index / rows) + (index % rows) * layout.row_pitch();
+            env.cpu
+                .read(address, output)
+                .map_err(|_| Error::InvalidArgument)?;
+        }
+        &packed
+    };
     let execution = execution(env.ext)?;
     let backing = match current {
         Some(backing) => backing,
@@ -539,7 +586,7 @@ fn capture_texture(
         0,
         [0; 3],
         [width, height, depth],
-        &bytes,
+        bytes,
     )? {
         execution.append(
             Command::Transfer(upload),
@@ -548,10 +595,9 @@ fn capture_texture(
             write,
         )?;
     }
-    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
     object.take_initial_data();
     *object.backing().unwrap() = Some(backing.clone());
-    object.mapping().unwrap().dynamic_uploaded(0);
+    object.mapping().unwrap().dynamic_uploaded(0, identity);
     Ok(backing)
 }
 
@@ -561,6 +607,7 @@ fn slots_for(
     stage: Stage,
     (reflection, locations, counters): (&Reflection, &[BindingLocation], &[(u32, u32)]),
     reads: &mut Vec<ResourceKey>,
+    retained_bytes: &mut usize,
 ) -> Result<SlotBindings, Error> {
     let state = &snapshot.stages[stage as usize];
     let mut slots = SlotBindings::default();
@@ -643,7 +690,8 @@ fn slots_for(
             }
             Sampler => {
                 let mut desc = sampler_description(env, state.samplers[index]);
-                let shader_bias = location.point_sampler || round_point_mip(desc);
+                let gpu_caps = caps(env.ext).ok_or(Error::Device)?;
+                let shader_bias = location.point_sampler || needs_shader_bias(gpu_caps, desc);
                 if location.point_sampler {
                     desc.Filter = 0;
                     desc.MinLOD = 0.;
@@ -682,7 +730,44 @@ fn slots_for(
                 .ok_or(Error::InvalidArgument)?;
                 let view = snapshot.view(view_slot).ok_or(Error::InvalidArgument)?;
                 let desc = description(env, view.resource)?;
-                reads.push(key(env, view.resource, view.desc.subresources().mips.start));
+                let resource = key(env, view.resource, view.desc.subresources().mips.start);
+                reads.push(resource);
+                if let super::Resource::Buffer(buffer) = desc {
+                    let unit = if view.desc.format() == 0 {
+                        buffer.stride()
+                    } else {
+                        let layout =
+                            crate::dxgi::formats::format_layout(view.desc.format()).unwrap();
+                        u32::from(layout.aligned_unit_bytes)
+                    };
+                    let elements = view.desc.elements();
+                    let range = elements.start * unit..elements.end * unit;
+                    // SRV reads leave the shadow authoritative. A later copy or
+                    // writable binding still acquires the native backing in order.
+                    let storage = if location.register == Resource
+                        && range.len().is_multiple_of(4)
+                        && captures_shadow(env, view.resource, desc)
+                    {
+                        *retained_bytes += range.len();
+                        let window = capture_shadow(env, view.resource, resource, range)?;
+                        StorageBinding::Window(BufferWindow::Captured(window))
+                    } else {
+                        let backing = if desc.usage() == Usage::Dynamic {
+                            Location::new(env, view.resource, 0)?.acquire(env, true)?
+                        } else {
+                            backing(env, view.resource, desc)?
+                        };
+                        let Backing::Buffer(buffer) = backing else {
+                            unreachable!()
+                        };
+                        StorageBinding::Buffer(BufferRange {
+                            buffer,
+                            range: u64::from(range.start)..u64::from(range.end),
+                        })
+                    };
+                    slots.storage.set(binding, storage);
+                    continue;
+                }
                 let backing = match desc {
                     super::Resource::Texture(texture)
                         if desc.usage() == Usage::Dynamic
@@ -691,9 +776,6 @@ fn slots_for(
                                 .dynamic_cpu_newer() =>
                     {
                         capture_texture(env, view.resource, desc, texture)?
-                    }
-                    super::Resource::Buffer(_) if desc.usage() == Usage::Dynamic => {
-                        Location::new(env, view.resource, 0)?.acquire(env, true)?
                     }
                     _ => backing(env, view.resource, desc)?,
                 };
@@ -733,21 +815,6 @@ fn slots_for(
                         } else {
                             slots.storage.set(binding, StorageBinding::Image(view));
                         }
-                    }
-                    (Backing::Buffer(buffer), super::Resource::Buffer(desc)) => {
-                        let unit = (view.desc.format() != 0)
-                            .then(|| crate::dxgi::formats::format_layout(view.desc.format()))
-                            .flatten()
-                            .map_or(desc.stride().max(4), |layout| {
-                                u32::from(layout.aligned_unit_bytes).max(1)
-                            });
-                        let elements = view.desc.elements();
-                        let range = u64::from(elements.start) * u64::from(unit)
-                            ..u64::from(elements.end) * u64::from(unit);
-                        slots.storage.set(
-                            binding,
-                            StorageBinding::Buffer(BufferRange { buffer, range }),
-                        );
                     }
                     _ => unreachable!(),
                 }
@@ -945,6 +1012,7 @@ struct Sampling {
 impl Sampling {
     fn new(env: &Env<'_>, snapshot: &Snapshot, stage: Stage, reflection: &Reflection) -> Self {
         use crate::dxgi::formats::{Channel, Interpretation};
+        let gpu_caps = caps(env.ext).unwrap();
         let mut state = Self::default();
         for binding in &reflection.bindings {
             if binding.register != Register::Sampler {
@@ -953,6 +1021,8 @@ impl Sampling {
             let slot = binding.slot;
             let sampler =
                 sampler_description(env, snapshot.stages[stage as usize].samplers[slot as usize]);
+            let round_mip = round_point_mip(sampler);
+            let shader_bias = needs_shader_bias(gpu_caps, sampler);
             let lod = LodSampler {
                 bias: sampler.MipLODBias,
                 min: sampler.MinLOD,
@@ -962,11 +1032,17 @@ impl Sampling {
                 } else {
                     sampler.MaxAnisotropy as u16
                 },
-                round_mip: round_point_mip(sampler),
+                round_mip,
+                shader_bias,
                 point: sampler.Filter == 0,
                 linear_comparison: sampler.Filter & 0x184 == 0x84,
             };
-            if reflection.lod_queries || lod.round_mip || lod.point || lod.linear_comparison {
+            if reflection.lod_queries
+                || lod.round_mip
+                || (lod.shader_bias && lod.bias != 0.)
+                || lod.point
+                || lod.linear_comparison
+            {
                 state.samplers.push((slot, lod));
             }
             let filter = BorderSampler {
@@ -983,6 +1059,10 @@ impl Sampling {
                 state.border_samplers.push(filter);
             }
         }
+        let has_shader_bias = state
+            .samplers
+            .iter()
+            .any(|(_, lod)| lod.shader_bias && lod.bias != 0.);
         for binding in &reflection.bindings {
             if binding.register != Register::Resource {
                 continue;
@@ -1041,7 +1121,9 @@ impl Sampling {
             }
             if (color_comparison
                 || !state.border_samplers.is_empty()
-                || state.manual_filter.contains(&binding.slot))
+                || state.manual_filter.contains(&binding.slot)
+                || (has_shader_bias
+                    && (depth || reflection.comparison_textures.contains(&binding.slot))))
                 && let Some(format) = format
             {
                 let channels = std::array::from_fn(|lane| {
@@ -1080,6 +1162,13 @@ impl Sampling {
                 });
             }
         }
+        if state.manual_filter.is_empty()
+            && state.color_comparison.is_empty()
+            && !(has_shader_bias
+                && (!state.depths.is_empty() || !reflection.comparison_textures.is_empty()))
+        {
+            state.manual_samplers.clear();
+        }
         state
     }
 
@@ -1107,6 +1196,14 @@ fn custom_border(desc: D3D11_SAMPLER_DESC) -> bool {
 
 fn round_point_mip(desc: D3D11_SAMPLER_DESC) -> bool {
     matches!(desc.Filter, 0 | 0x14) && desc.MinLOD.fract() == 0. && desc.MaxLOD.fract() == 0.
+}
+
+fn needs_shader_bias(caps: &adv_gpu::Caps, desc: D3D11_SAMPLER_DESC) -> bool {
+    round_point_mip(desc)
+        || (desc.MipLODBias != 0.0
+            && (desc.MipLODBias.abs() > caps.limits.max_sampler_lod_bias
+                || f32::from((desc.MipLODBias * 256.).round() as i16).abs() / 256.0
+                    > caps.limits.max_sampler_lod_bias))
 }
 
 fn sampler_desc(desc: D3D11_SAMPLER_DESC, mode: BindingKind, shader_bias: bool) -> r::SamplerDesc {
@@ -2191,30 +2288,29 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
             )
         };
         drop(cache);
-        let vertex_bindings = slots_for(env, &snapshot, Stage::Vertex, vertex_slots, &mut reads)?;
+        let mut bind = |stage, layout| {
+            slots_for(
+                env,
+                &snapshot,
+                stage,
+                layout,
+                &mut reads,
+                &mut capture.bytes,
+            )
+        };
+        let vertex_bindings = bind(Stage::Vertex, vertex_slots)?;
         let geometry_bindings = gs_slots
-            .map(|layout| slots_for(env, &snapshot, Stage::Geometry, layout, &mut reads))
+            .map(|layout| bind(Stage::Geometry, layout))
             .transpose()?
             .unwrap_or_default();
         let (hull, domain) = if let Some((hull, domain)) = tessellation_bindings {
-            (
-                slots_for(env, &snapshot, Stage::Hull, hull, &mut reads)?,
-                slots_for(env, &snapshot, Stage::Domain, domain, &mut reads)?,
-            )
+            (bind(Stage::Hull, hull)?, bind(Stage::Domain, domain)?)
         } else {
             (SlotBindings::default(), SlotBindings::default())
         };
         let fragment = pixel_code
             .as_ref()
-            .map(|code| {
-                slots_for(
-                    env,
-                    &snapshot,
-                    Stage::Pixel,
-                    bindings(&code.code),
-                    &mut reads,
-                )
-            })
+            .map(|code| bind(Stage::Pixel, bindings(&code.code)))
             .transpose()?
             .unwrap_or_default();
         (
@@ -2698,12 +2794,14 @@ fn compute(
     )?;
     let mut reads = Vec::new();
     reads.extend(indirect_read);
+    let mut retained_bytes = 0;
     let bindings = slots_for(
         env,
         &snapshot,
         Stage::Compute,
         bindings(&code.code),
         &mut reads,
+        &mut retained_bytes,
     )?;
     let mut arguments = arguments;
     if let Some(buffer) = queries::predicate(env, snapshot.predication.predicate) {
@@ -2756,7 +2854,7 @@ fn compute(
             key: 0,
             reads: &reads,
             writes: &writes,
-            retained_bytes: 0,
+            retained_bytes,
         },
     )?;
     Ok(())

@@ -1,7 +1,7 @@
 //! Tests read lazy producers; only recovery constructs a guest EFLAGS word.
 use super::{
-    A, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Lsl, Lsr, Reg, T, U, W, X, adcs,
-    add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
+    A, Asm, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Label, Lsl, Lsr, Reg, T, U, W, X,
+    adcs, add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
     fmov_from_v, fmov_to_v, lsl_imm, lsr_imm, movz, mul, mvn, orr, orr_imm, sbcs, sbfx, shiftv,
     sub, sub_imm, subs, subs_imm, ubfx,
 };
@@ -9,7 +9,7 @@ use crate::translate::front::tags::ConditionCode as CC;
 
 // Positive conditions: O, B, E, BE, S, P, L, LE; their partners invert.
 // A cleared mask bit selects a recipe over just the needed guest status bits.
-const CONDITIONS: [(u8, [Cond; 8]); 20] = {
+const CONDITIONS: [(u8, [Cond; 8]); 22] = {
     use Cond::*;
     [
         (0xd7, [Vs, Hs, Eq, Eq, Mi, Eq, Lt, Le]), // Add
@@ -32,8 +32,30 @@ const CONDITIONS: [(u8, [Cond; 8]); 20] = {
         (0, [Eq; 8]),
         (0, [Eq; 8]),                             // Sahf
         (0x2a, [Eq, Lt, Eq, Le, Eq, Vs, Eq, Eq]), // X87CompareFold
+        (0, [Eq; 8]),                             // Double shift
+        (0x04, [Eq; 8]),                          // Zero
     ]
 };
+
+/// A condition ready to branch on.
+pub(super) enum BranchTest {
+    Flags(Cond),
+    /// Whether the register is nonzero is this.
+    NonZero(Reg, bool),
+    /// Whether the register is negative is this.
+    Sign(Reg, bool),
+}
+
+impl BranchTest {
+    /// Branches to `target` if the condition is `when`.
+    pub(super) fn branch(self, asm: &mut Asm, when: bool, target: Label) {
+        match self {
+            Self::Flags(cond) => asm.b_cond(if when { cond } else { cond.invert() }, target),
+            Self::NonZero(r, is) => asm.cbz(W, is == when, r, target),
+            Self::Sign(r, is) => asm.tbz(is == when, r, 31, target),
+        }
+    }
+}
 
 impl Emitter<'_> {
     fn compare_floats(&mut self, kind: FlagKind, width: u8, a: Host, b: Host) {
@@ -50,7 +72,9 @@ impl Emitter<'_> {
     }
 
     pub(super) fn condition(&mut self, flags: Host, cc: CC) -> Cond {
-        if let Some(cond) = self.native(flags, cc) {
+        if let Host::Flags(n) = flags
+            && let Some(cond) = self.native(self.flags[n as usize], cc)
+        {
             return cond;
         }
         let (bits, invert) = match cc {
@@ -82,13 +106,30 @@ impl Emitter<'_> {
         if invert { Cond::Eq } else { Cond::Ne }
     }
 
-    fn native(&mut self, flags: Host, cc: CC) -> Option<Cond> {
-        let Host::Flags(n) = flags else {
-            return None;
-        };
+    /// What a branch on `cc` tests: a register itself where that decides it.
+    pub(super) fn branch_test(&mut self, flags: Host, cc: CC) -> BranchTest {
+        if let Host::Flags(n) = flags
+            && let FlagRecipe {
+                kind: FlagKind::Logic,
+                width: 4,
+                a,
+                ..
+            } = self.flags[n as usize]
+            && matches!(cc, CC::e | CC::ne | CC::s | CC::ns)
+        {
+            let a = self.gp_at(a, T);
+            return match cc {
+                CC::e | CC::ne => BranchTest::NonZero(a, cc == CC::ne),
+                _ => BranchTest::Sign(a, cc == CC::s),
+            };
+        }
+        BranchTest::Flags(self.condition(flags, cc))
+    }
+
+    fn native(&mut self, r: FlagRecipe, cc: CC) -> Option<Cond> {
         let FlagRecipe {
             kind, width, a, b, ..
-        } = self.flags[n as usize]?;
+        } = r;
         if cc == CC::None {
             return None;
         }
@@ -103,7 +144,7 @@ impl Emitter<'_> {
         if kind.floating() {
             self.compare_floats(kind, width, a, b);
         } else {
-            self.arithmetic(flags, Reg::ZR);
+            self.arithmetic(r, Reg::ZR);
         }
         Some(if cc as u8 & 1 == 0 {
             row[column].invert()
@@ -112,12 +153,8 @@ impl Emitter<'_> {
         })
     }
 
-    fn arithmetic(&mut self, flags: Host, d: Reg) {
+    fn arithmetic(&mut self, r: FlagRecipe, d: Reg) {
         use FlagKind::*;
-        let Host::Flags(n) = flags else {
-            unreachable!()
-        };
-        let r = self.flags[n as usize].unwrap();
         let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
         let immediate = r.immediate;
         let subtract = matches!(kind, Sub | SubBorrow | Decrement | Negate);
@@ -145,7 +182,7 @@ impl Emitter<'_> {
             ar = T;
         }
         match kind {
-            Logic => self.asm.emit(ands(W, d, ar, ar, Lsl, 0)),
+            Logic | Zero => self.asm.emit(ands(W, d, ar, ar, Lsl, 0)),
             Increment | Decrement => {
                 if shift == 0 {
                     self.asm.emit(imm_op(W, d, ar, 1, false));
@@ -193,12 +230,16 @@ impl Emitter<'_> {
             self.asm.emit(ubfx(W, T, r, bit, 1));
             return;
         };
-        let r = self.flags[n as usize].unwrap();
+        self.recipe_bit(self.flags[n as usize], bit);
+    }
+
+    pub(super) fn recipe_bit(&mut self, r: FlagRecipe, bit: u32) {
         let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
         use FlagKind::*;
         if matches!(kind, Increment | Decrement) && bit == 0
             || matches!(kind, MulSigned | MulUnsigned | Rol | Ror) && !matches!(bit, 0 | 11)
             || kind == CarryBit && bit != 0
+            || kind == Zero && bit != 6
             || matches!(kind, Sahf | X87CompareFold) && bit == 11
         {
             self.prior_bit(prior, bit);
@@ -207,6 +248,21 @@ impl Emitter<'_> {
         if kind == Sahf {
             let ar = self.gp_at(a, T);
             self.asm.emit(ubfx(W, T, ar, bit, 1));
+            return;
+        }
+        if kind == DoubleShift {
+            match bit {
+                0 => {
+                    let br = self.gp_at(b, T);
+                    self.asm.emit(ubfx(W, T, br, width.into(), 1));
+                }
+                4 | 11 => self.prior_bit(prior, bit),
+                _ => {
+                    let ar = self.gp_at(a, T);
+                    self.asm.emit(ubfx(W, T, ar, 0, 32));
+                    self.result_bit(32, bit);
+                }
+            }
             return;
         }
         if matches!(kind, CarryBit | MulUnsigned) {
@@ -229,7 +285,7 @@ impl Emitter<'_> {
                 Logic | UnorderedCompare | OrderedCompare => self.imm(T, 0),
                 X87CompareFold => self.imm(T, u64::from(width & 1)),
                 _ => {
-                    self.arithmetic(flags, T);
+                    self.arithmetic(r, T);
                     let ar = self.gp_at(a, U);
                     self.asm.emit(eor(W, T, T, ar, Lsl, 0));
                     match kind {
@@ -256,7 +312,7 @@ impl Emitter<'_> {
             11 => CC::o,
             _ => CC::p,
         };
-        if let Some(c) = self.native(flags, cc) {
+        if let Some(c) = self.native(r, cc) {
             self.asm.emit(cset(W, T, c));
             return;
         }
@@ -289,7 +345,7 @@ impl Emitter<'_> {
         }
         // Arithmetic places the numeric result in T only for parity or a
         // narrow carrying operation's zero test; no guest flags are assembled.
-        self.arithmetic(flags, T);
+        self.arithmetic(r, T);
         self.result_bit(bits, bit);
     }
 

@@ -42,6 +42,13 @@ pub(super) fn stages(stages: Stages) -> vk::ShaderStageFlags {
     }
     flags
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct StorageLayout {
+    pub stride: u32,
+    pub header: u32,
+    pub query_length: bool,
+}
+
 /// Where a heap binding's index, and a storage buffer's element offset, live
 /// in the push block. Resolved once per compiled pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,14 +56,12 @@ pub(super) struct Field {
     pub(super) word: u32,
     pub(super) shift: u32,
     pub(super) mask: u32,
-    pub(super) offset: Option<u32>,
-    pub(super) stride: u32,
-    /// Struct members precede the outer array: they read from the buffer
-    /// start, so the binding offset must be zero.
-    pub(super) header: bool,
+    /// Push word for the element offset and the shader's array layout.
+    pub(super) storage: Option<(u32, StorageLayout)>,
 }
 /// Heap indices share words when they fit in 16 bits. Each storage offset
-/// has its own full word; register numbers do not consume gaps.
+/// has its own full word, followed by the element count for compact shaders
+/// that query it. Register numbers do not consume gaps.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PushLayout {
     /// By group, indexed by slot.
@@ -65,12 +70,12 @@ pub(super) struct PushLayout {
 }
 impl PushLayout {
     /// `bindings` sorted by `(group, slot)`; `strides` are the storage array
-    /// strides the shaders declare, by slot, with their header flags.
+    /// layouts the shaders declare, by slot.
     pub(super) fn new(
         bindings: &[Binding],
         heap: &Heap,
         bytes: u32,
-        strides: &HashMap<u32, (u32, bool)>,
+        strides: &HashMap<u32, StorageLayout>,
     ) -> Option<Self> {
         let mut layout = Self::default();
         let mut half = None;
@@ -101,22 +106,20 @@ impl PushLayout {
             if fields.len() <= slot {
                 fields.resize(slot + 1, None);
             }
-            // A slot no shader reads has no stride; its offset is unused.
-            let (stride, header) = strides.get(&binding.slot).copied().unwrap_or((1, false));
             fields[slot] = Some(Field {
                 word,
                 shift,
                 mask: if packed { 65535 } else { u32::MAX },
-                offset: None,
-                stride,
-                header,
+                storage: None,
             });
         }
         for binding in bindings {
-            if matches!(binding.kind, BindingKind::StorageBuffer { .. }) {
+            if matches!(binding.kind, BindingKind::StorageBuffer { .. })
+                && let Some(&storage) = strides.get(&binding.slot)
+            {
                 let field = layout.fields[3][binding.slot as usize].as_mut().unwrap();
-                field.offset = Some(layout.words as u32);
-                layout.words += 1;
+                field.storage = Some((layout.words as u32, storage));
+                layout.words += 1 + usize::from(storage.query_length);
             }
         }
         (layout.words * 4 <= bytes as usize).then_some(layout)
@@ -130,6 +133,9 @@ impl PushLayout {
 /// the most a 16-bit packed index addresses; samplers, storage images and
 /// storage buffers are host-owned and few.
 const CAPACITY: [u32; 4] = [65536, 1024, 1024, 1024];
+// Copy-only buffers can outlive their submission in a staging pool. Their
+// optional descriptors may only use headroom above the regular heap.
+const COPY_SLOTS: u32 = 64;
 
 pub(super) struct Heap {
     device: ash::Device,
@@ -143,12 +149,14 @@ pub(super) struct Heap {
 }
 struct HeapState {
     free: [Vec<u32>; 4],
+    copies: Vec<u32>,
 }
 impl Heap {
     pub(super) fn new(
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         device: &ash::Device,
+        shader_copies: bool,
     ) -> Result<Self> {
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
         unsafe {
@@ -171,11 +179,18 @@ impl Heap {
                 .max_descriptor_set_update_after_bind_storage_buffers
                 .min(indexing.max_per_stage_descriptor_update_after_bind_storage_buffers),
         ];
-        let counts: [u32; 4] = std::array::from_fn(|kind| {
-            limits[kind]
-                .min(CAPACITY[kind])
-                .min(indexing.max_per_stage_update_after_bind_resources / 4)
-        });
+        let per_kind = indexing.max_per_stage_update_after_bind_resources / 4;
+        let regular: [u32; 4] =
+            std::array::from_fn(|kind| limits[kind].min(CAPACITY[kind]).min(per_kind));
+        let mut counts = regular;
+        if shader_copies {
+            let spare = indexing
+                .max_update_after_bind_descriptors_in_all_pools
+                .saturating_sub(regular.iter().sum());
+            counts[3] = (regular[3] + COPY_SLOTS.min(spare))
+                .min(limits[3])
+                .min(per_kind);
+        }
         let kinds = [
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLER,
@@ -207,7 +222,8 @@ impl Heap {
             pool: vk::DescriptorPool::null(),
             uniforms: vk::DescriptorPool::null(),
             state: Mutex::new(HeapState {
-                free: counts.map(|n| (0..n).rev().collect()),
+                free: regular.map(|n| (0..n).rev().collect()),
+                copies: (regular[3]..counts[3]).rev().collect(),
             }),
         };
         unsafe {
@@ -219,7 +235,7 @@ impl Heap {
                         .push_next(&mut flags_info),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "heap layout"))?;
             let sizes: Vec<_> = kinds
                 .iter()
                 .enumerate()
@@ -236,14 +252,14 @@ impl Heap {
                         .pool_sizes(&sizes),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "heap pool"))?;
             heap.set = device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(heap.pool)
                         .set_layouts(&[heap.layout]),
                 )
-                .map_err(vk_error)?[0];
+                .map_err(|e| vk_error_at(e, "heap set"))?[0];
             // Uniforms use one dynamic descriptor written once per buffer/block size.
             // Separate uniform sets let offsets change without descriptor allocation or
             // updates; descriptor indexing forbids dynamic descriptors in the heap.
@@ -258,7 +274,7 @@ impl Heap {
                     ]),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "uniform layout"))?;
             heap.uniforms = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -270,13 +286,15 @@ impl Heap {
                         }]),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "uniform pool"))?;
             Ok(heap)
         }
     }
     #[cfg(test)]
     pub(super) fn used(&self, kind: usize) -> usize {
-        self.counts[kind] as usize - self.state.lock().unwrap().free[kind].len()
+        let state = self.state.lock().unwrap();
+        let copies = if kind == 3 { state.copies.len() } else { 0 };
+        self.counts[kind] as usize - state.free[kind].len() - copies
     }
     pub(super) fn insert(
         &self,
@@ -285,8 +303,23 @@ impl Heap {
         buffer: Option<vk::DescriptorBufferInfo>,
         image: Option<vk::DescriptorImageInfo>,
     ) -> Result<u32> {
+        self.try_insert(context, kind, buffer, image, false)
+            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))
+    }
+    pub(super) fn try_insert(
+        &self,
+        context: &Context,
+        kind: usize,
+        buffer: Option<vk::DescriptorBufferInfo>,
+        image: Option<vk::DescriptorImageInfo>,
+        optional: bool,
+    ) -> Option<u32> {
         let mut state = self.state.lock().unwrap();
-        let index = state.free[kind].pop().ok_or(Error::OutOfMemory)?;
+        let index = if optional {
+            state.copies.pop()?
+        } else {
+            state.free[kind].pop()?
+        };
         let mut write = vk::WriteDescriptorSet::default()
             .dst_set(self.set)
             .dst_binding(kind as u32)
@@ -309,17 +342,25 @@ impl Heap {
         unsafe {
             context.update_descriptor_sets(&[write]);
         }
-        Ok(index)
+        Some(index)
     }
     pub(super) fn free(&self, kind: usize, index: u32) {
-        self.state.lock().unwrap().free[kind].push(index);
+        let mut state = self.state.lock().unwrap();
+        if kind == 3 && index >= CAPACITY[3] {
+            state.copies.push(index);
+        } else {
+            state.free[kind].push(index);
+        }
     }
     /// Restores ascending allocation order (`0, 1, 2, ...`) once startup
     /// canaries have reaped every temporary descriptor.
     pub(super) fn reset_free_order(&self) {
         let mut state = self.state.lock().unwrap();
+        let copies = state.copies.len();
+        state.copies.sort_unstable_by(|a, b| b.cmp(a));
         for (kind, list) in state.free.iter_mut().enumerate() {
-            debug_assert_eq!(list.len(), self.counts[kind] as usize);
+            let total = list.len() + if kind == 3 { copies } else { 0 };
+            debug_assert_eq!(total, self.counts[kind] as usize);
             let tail = list.len().saturating_sub(8);
             list[tail..].sort_unstable_by(|a, b| b.cmp(a));
         }
@@ -331,7 +372,7 @@ impl Heap {
         size: u64,
     ) -> Result<vk::DescriptorSet> {
         let _lock = self.state.lock().unwrap();
-        let set = context.result(unsafe {
+        let set = context.result("uniform descriptor set", unsafe {
             context.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.uniforms)
@@ -528,19 +569,24 @@ impl Bindings {
             word,
             (self.push[word] & !(field.mask << field.shift)) | (bound.index << field.shift),
         );
-        if let Some(word) = field.offset {
-            let stride = u64::from(field.stride);
+        if let Some((word, storage)) = field.storage {
+            let word = word as usize;
+            let stride = u64::from(storage.stride);
             debug_assert!(
                 bound.offset.is_multiple_of(stride),
                 "storage offset {} is not a multiple of the array stride {stride}",
                 bound.offset
             );
             debug_assert!(
-                bound.offset == 0 || !field.header,
+                bound.offset == 0 || storage.header == 0,
                 "storage offset {} on a struct whose members precede its array",
                 bound.offset
             );
-            self.set_word(word as usize, (bound.offset / stride) as u32);
+            self.set_word(word, (bound.offset / stride) as u32);
+            if storage.query_length {
+                let bytes = bound.size.saturating_sub(u64::from(storage.header));
+                self.set_word(word + 1, (bytes / stride) as u32);
+            }
         }
     }
     pub(super) fn bind(
@@ -571,7 +617,13 @@ impl Bindings {
                         size: slice.size,
                         layout: 0,
                         index: if storage {
-                            core.storage.unwrap_or(0)
+                            match core.storage_index() {
+                                Ok(index) => index,
+                                Err(error) => {
+                                    encoder.error = Some(error);
+                                    return;
+                                }
+                            }
                         } else {
                             0
                         },
@@ -955,10 +1007,11 @@ impl Bindings {
             let writes: ArrayVec<_, 32> = batch
                 .iter()
                 .map(|&(index, b)| {
+                    let (number, ty) = compiled.descriptors[index];
                     let write = vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(b.slot * 4 + group(b.kind))
-                        .descriptor_type(compiled.descriptor_types[index]);
+                        .dst_binding(number)
+                        .descriptor_type(ty);
                     match b.kind {
                         BindingKind::UniformBuffer | BindingKind::StorageBuffer { .. } => {
                             nb += 1;
@@ -1015,7 +1068,7 @@ pub(super) struct DescriptorArena {
 impl DescriptorArena {
     pub(super) fn reset(&mut self, context: &Context) -> Result<()> {
         for &pool in self.pools.iter().flatten() {
-            context.result(unsafe {
+            context.result("reset descriptor pool", unsafe {
                 context
                     .device
                     .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
@@ -1056,7 +1109,7 @@ impl DescriptorArena {
                     return Ok((sets[0], true));
                 }
                 Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
-                Err(error) => return context.result(Err(error)),
+                Err(error) => return context.result("allocate descriptor sets", Err(error)),
             }
         }
         // Every pool holds every kind: a set may only come from a pool sized
@@ -1080,7 +1133,7 @@ impl DescriptorArena {
         } else {
             vk::DescriptorPoolCreateFlags::empty()
         };
-        let pool = context.result(unsafe {
+        let pool = context.result("descriptor pool", unsafe {
             context.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .flags(flags)
@@ -1090,7 +1143,7 @@ impl DescriptorArena {
             )
         })?;
         pools.push(pool);
-        let set = context.result(allocate(pool))?[0];
+        let set = context.result("allocate descriptor sets", allocate(pool))?[0];
         self.sets.insert(key.to_vec(), set);
         Ok((set, true))
     }

@@ -41,22 +41,35 @@ fn schedule(
     };
     let Ok(inputs) = (match declaration {
         Some(elements) => declaration_inputs(elements, vs),
-        None => super::inputs(env, pointer, vs),
+        None => super::inputs(env, &hot, vs),
     }) else {
+        return;
+    };
+    let cascade = if ids[1].is_some() {
+        Default::default()
+    } else {
+        hot.stages()
+    };
+    let Ok(color) = color_features(
+        stages[1].as_ref().map(|s| s.0.as_ref()),
+        &hot.shaders.pixel_constants,
+        d.secondary_render_target.is_some(),
+    ) else {
         return;
     };
     let key = ProgramKey {
         vertex: ids[0],
         pixel: ids[1],
         inputs: inputs.iter().map(|i| (i.register, i.format)).collect(),
-        second: false,
+        second: cascade.second().is_some(),
         features: (hot.fixed.render[&152], hot.fixed.render[&28] != 0),
-        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot)),
+        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot), cascade)
+            | color,
         fixed_vertex: None,
     };
     let streams_meta = hot.buffers.streams;
     let frequencies = hot.buffers.frequencies;
-    drop(hot);
+
     // The first draw is predicted to match the last one (triangle lists
     // before any); raster conversion and attachments are the draw's own.
     let (kind, up_stride) = env
@@ -68,11 +81,12 @@ fn schedule(
     let prediction = fixed::topology(kind)
         .ok()
         .and_then(|topology| fixed::prepare_state(env, pointer, topology, None).ok())
-        .map(|(target, _, lowered)| {
-            let state = lowered.state;
-            let textures = std::array::from_fn(|slot| texture(env, pointer, slot, &state).ok());
+        .map(|(target, _, raster)| {
+            let state = raster.lowered.state;
+            let textures = std::array::from_fn(|slot| texture(env, &hot, slot, &state).ok());
             (target, state, textures)
         });
+    drop(hot);
     let streams: Vec<_> = (0..16)
         .filter_map(|n| {
             let attributes: Vec<_> = inputs
@@ -134,28 +148,20 @@ fn schedule(
     }
     cache.warming_order.push_back((key.clone(), bytes));
     cache.warming_bytes += bytes;
-    let features = (false, key.features.0, key.features.1, key.fixed);
+    let features = (key.second, key.features.0, key.features.1, key.fixed);
     let job = Compile::spawn_background(bytes, cache.counters.clone(), move || {
         let translations = stages
             .each_ref()
             .map(|s| s.as_ref().map(|(_, t)| t.0.resolve().clone()).transpose())
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
-        let mut slots = Vec::new();
-        for (stage, t) in translations.iter().enumerate() {
-            if let Some(t) = t {
-                if t.samplers
-                    .iter()
-                    .any(|s| s.dimension != SamplerDimension::D2)
-                {
-                    return Err("unsupported warm sampler".into());
-                }
-                slots.extend(t.samplers.iter().map(|s| (stage == 0, s.index)));
-            }
-        }
-        if stages[1].is_none() {
-            slots.push((false, 0));
-        }
+        let slots = Samplers::resolve(
+            translations[0].as_deref(),
+            translations[1].as_deref(),
+            cascade,
+        )
+        .map_err(|_| "unsupported warm sampler")?
+        .slots;
         let source = source::build(
             stages[0].as_ref().map(|s| s.0.as_ref()),
             stages[1].as_ref().map(|s| s.0.as_ref()),
@@ -448,7 +454,7 @@ mod tests {
             .find(|(key, _)| {
                 key.vertex.is_some()
                     && key.pixel.is_some()
-                    && key.inputs == vec![(0, AttributeFormat::Float3)]
+                    && *key.inputs == [(0, AttributeFormat::Float3)]
             })
             .unwrap();
         assert!(key.vertex.is_some());

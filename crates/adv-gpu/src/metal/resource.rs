@@ -68,7 +68,7 @@ impl Device {
             ));
         }
         let d = self.texture_descriptor(desc)?;
-        let raw = self.new_texture(&d).ok_or(Error::OutOfMemory)?;
+        let raw = self.new_texture(&d).ok_or(Error::OutOfMemory(None))?;
         Ok(self.wrap_image(raw, desc))
     }
     /// The texture descriptor for `desc`, after checking it against the caps.
@@ -197,7 +197,7 @@ impl Device {
                 desc.size as usize,
                 mode | MTLResourceOptions::HazardTrackingModeTracked,
             )
-            .ok_or(Error::OutOfMemory)?;
+            .ok_or(Error::OutOfMemory(None))?;
         raw.setLabel(Some(&NSString::from_str(desc.label)));
         Ok(crate::Buffer {
             inner: Buffer(
@@ -277,7 +277,7 @@ impl Device {
             .0
             .raw
             .newSamplerStateWithDescriptor(&d)
-            .ok_or(Error::OutOfMemory)?;
+            .ok_or(Error::OutOfMemory(None))?;
         let sampler = Sampler(Arc::new(raw));
         samplers.insert(*desc, sampler.clone());
         Ok(crate::Sampler { inner: sampler })
@@ -558,6 +558,10 @@ fn alpha_swizzle() -> MTLTextureSwizzleChannels {
     }
 }
 impl ImageView {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.depth_plane == other.depth_plane
+            && std::ptr::eq(Retained::as_ptr(&self.raw), Retained::as_ptr(&other.raw))
+    }
     pub(crate) fn format(&self) -> Format {
         self.format
     }
@@ -572,13 +576,13 @@ impl Buffer {
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
-    pub(crate) fn mapped(&self) -> Option<NonNull<[u8]>> {
+    pub(crate) fn mapped(&self, len: u64) -> Option<NonNull<[u8]>> {
         if self.desc().memory == Memory::Device {
             return None;
         }
         Some(NonNull::slice_from_raw_parts(
             self.0.raw.contents().cast(),
-            self.desc().size as usize,
+            len as usize,
         ))
     }
     /// Shared storage is coherent.

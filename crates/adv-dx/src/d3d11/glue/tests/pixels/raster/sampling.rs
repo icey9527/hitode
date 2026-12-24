@@ -70,21 +70,52 @@ impl SampleOutput {
                 *word = (*word as f32).to_bits();
             }
         }
+        // Adreno's filter precision: BC1 and BC3 colors interpolate within two codes,
+        // sRGB decodes within half an encoded code, and gradients round the
+        // level fraction to a quarter. Point sampling stays exact.
+        let srgb = cfg!(target_os = "android") && name.starts_with("srgb-decode");
+        let precision = if !cfg!(target_os = "android") {
+            0.
+        } else if name.starts_with("bc1-") || name.starts_with("bc3-") {
+            2.1 / 255.
+        } else if (name.contains("mip-linear") || name.contains("aniso"))
+            && !name.contains("single-level")
+        {
+            5. / 255.
+        } else {
+            0.
+        };
+        let tolerance = tolerance.max(precision);
         let pixels = self.draw(r, parameters, warp.len());
         for (x, (actual, warp)) in pixels.iter().zip(&warp).enumerate() {
             for (channel, (&value, &reference)) in actual.iter().zip(warp).enumerate() {
                 let bc_color = channel < 3
                     && (name.starts_with("bc3-")
                         || name == "bc1-3color-blue-red-transparent" && x % 4 == 2);
-                let tolerance = if bc_color { 1. / 255. } else { tolerance };
+                let tolerance = if bc_color {
+                    precision.max(1. / 255.)
+                } else {
+                    tolerance
+                };
                 let difference = (f32::from_bits(value) - f32::from_bits(reference)).abs();
+                let encoded = |bits: u32| {
+                    let v = f32::from_bits(bits);
+                    if v <= 0.0031308 {
+                        v * 12.92
+                    } else {
+                        1.055 * v.powf(1. / 2.4) - 0.055
+                    }
+                };
+                let srgb_code = srgb
+                    && channel < 3
+                    && (encoded(value) - encoded(reference)).abs() <= 0.5 / 255.;
                 let bc_code = bc_color
                     && ((f32::from_bits(value) * 255.).round()
                         - (f32::from_bits(reference) * 255.).round())
                     .abs()
                         <= 1.;
                 assert!(
-                    value == reference || difference <= tolerance || bc_code,
+                    value == reference || difference <= tolerance || bc_code || srgb_code,
                     "{name}[{x}][{channel}] is {value:08x}, hardware {:08x}, WARP {reference:08x}",
                     hardware[x][channel]
                 );
@@ -246,6 +277,7 @@ fn dynamic_texture_sampling_sees_gpu_copies_before_mapping() {
     let views = gpu::capture_counters(&r.machine.ext)
         .unwrap()
         .image_views_created;
+    write_texel(&mut r, 0xff00_ff00u32);
     r.draw(1..2, [0.; 4]);
     #[cfg(feature = "d3d9-counters")]
     assert_eq!(
@@ -267,6 +299,12 @@ fn dynamic_texture_sampling_sees_gpu_copies_before_mapping() {
             .image_views_created,
         views
     );
+    // The GPU copy replaces the last upload, even if the next map restores
+    // the same shadow bytes as that upload.
+    r.call(47, &[dynamic, source]);
+    write_texel(&mut r, 0xffff_0000u32);
+    let pixels = output.draw(&mut r, [0.; 4], 1);
+    assert_eq!(pixels, [[0.0f32, 0., 1., 1.].map(f32::to_bits)]);
 }
 
 #[test]
@@ -321,6 +359,36 @@ fn windows_sampler_lod_and_resource_clamp_through_guest_vtables() {
     assert_eq!(available[0], (48f32 / 255.).to_bits());
     r.call(55, &[resource, 6.25f32.to_bits()]);
     assert_eq!(output.draw(&mut r, [0., 0., 0., 6.], 1)[0], [0; 4]);
+}
+
+#[test]
+fn linear_and_anisotropic_sampler_lod_bias_through_guest_vtables() {
+    const TOLERANCE: f32 = 1. / 255.;
+    let mut r = Raster::new();
+    let output = SampleOutput::new(&mut r);
+    let levels: Vec<_> = (0..7)
+        .map(|mip| vec![0xff000000 | (mip * 32 + 16); (64usize >> mip).pow(2)])
+        .collect();
+    sampled(&mut r, 28, [64, 64], &levels, 0);
+    r.shader(15, 9, SAMPLE_GRAD);
+    for (filter, bias, expected_i16, expected_i24) in [
+        (0x15, -1.5f32, 32. / 255., 64. / 255.),
+        (0x15, 1.0f32, 112. / 255., 144. / 255.),
+        (0x55, -1.5f32, 32. / 255., 64. / 255.),
+    ] {
+        sampler(&mut r, filter, 3, [bias, -f32::MAX, f32::MAX]);
+        let pixels = output.draw(&mut r, [0.5, 0.5, 0., 0.], 32);
+        let actual_i16 = f32::from_bits(pixels[16][0]);
+        let actual_i24 = f32::from_bits(pixels[24][0]);
+        assert!(
+            (actual_i16 - expected_i16).abs() <= TOLERANCE,
+            "filter={filter:#x} bias={bias}: i=16 got {actual_i16}, expected {expected_i16}"
+        );
+        assert!(
+            (actual_i24 - expected_i24).abs() <= TOLERANCE,
+            "filter={filter:#x} bias={bias}: i=24 got {actual_i24}, expected {expected_i24}"
+        );
+    }
 }
 
 const DEPTH_WRITE: &[u8] =

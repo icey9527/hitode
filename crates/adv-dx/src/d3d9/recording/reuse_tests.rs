@@ -52,6 +52,7 @@ fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
         dirty::flush_bound(&mut env(f), pointer, |_| Outcome::Return(0)),
         Outcome::Return(0)
     ));
+    let indices = &buffers::Indices::new(indices.iter().copied());
     let outcome = indexed(&mut env(f), pointer, (4, 1, indices), |env| {
         builds.set(builds.get() + 1);
         programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
@@ -67,6 +68,46 @@ fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
     assert_eq!(a.bytes, b.bytes);
     assert!(a.reads == b.reads && a.writes == b.writes && a.samples == b.samples);
     assert_eq!(a.bounds, b.bounds);
+}
+
+// spec: GFX-REC-4, GFX-REC-11
+#[test]
+fn missed_readback_prediction_does_not_replay_whole_bounds() {
+    let (mut f, data) = reuse_fixture();
+    f.m.cpu.write_u32(data + 32, 7f32.to_bits()).unwrap();
+    let owner = id(&mut f);
+    let builds = std::cell::Cell::new(0);
+    let back = f.back;
+    let image = com(&env(&mut f))
+        .identity::<Payload>(&f.m.sys.objects, back)
+        .unwrap();
+    let target = key::content(&env(&mut f), image, None, 0);
+    for n in 0..3 {
+        clear(&mut f, if n == 0 { 0xff112233 } else { 0xff445566 });
+        if n == 1 {
+            frame(&mut env(&mut f), owner).predicted_readback = Some(ReadbackStream {
+                target,
+                expected: 10,
+                queued: 0,
+                submitted_at: None,
+                resubmitted: false,
+            });
+        }
+        if n > 0 {
+            reuse_draw(&mut f, &[0, 1, 2], &builds);
+            let mut e = env(&mut f);
+            let recording = frame(&mut e, owner);
+            assert!(!recording.core.partial);
+            assert_eq!(
+                recording.core.damage.write_bounds(1).unwrap().w == 16,
+                n == 1
+            );
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[f.device]);
+        present(&mut f);
+        f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
+    }
+    assert_eq!(builds.get(), 2);
 }
 
 #[test]
@@ -108,12 +149,13 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
         let pointer = f.device;
         let owner = id(&mut f);
         let start = std::time::Instant::now();
+        let indices = &buffers::Indices::new([0, 1, 2].into_iter());
         for _ in 0..220 {
             let build = |env: &mut Env<'_>| {
-                programmable::prepare(env, pointer, 4, 1, None, Some(&[0, 1, 2]), 0)
+                programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
             };
             let outcome = if cached {
-                indexed(&mut env(&mut f), pointer, (4, 1, &[0, 1, 2]), build)
+                indexed(&mut env(&mut f), pointer, (4, 1, indices), build)
             } else {
                 let draw = build(&mut env(&mut f)).unwrap();
                 record(&mut env(&mut f), owner, Operation::Draw(draw))
@@ -127,6 +169,85 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
         f.okay("IDirect3DDevice9::EndScene", &[pointer]);
         present(&mut f);
         f.okay("IDirect3DDevice9::BeginScene", &[pointer]);
+    }
+}
+
+#[test]
+// spec: GFX-REC-11, GFX-FIXED-2
+fn disabled_cascade_reuses_draws_until_a_state_block_restores_sampling() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    let builds = std::cell::Cell::new(0);
+    f.okay("IDirect3DDevice9::SetPixelShader", &[d, 0]);
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x144]);
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let output = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[d, 2, 2, 1, 0, 21, 1, output, 0],
+    );
+    let texture = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, output]);
+    let block = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 0, 1, 1]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 0, 3, 3]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 1);
+    let owner = id(&mut f);
+    assert!(
+        frame(&mut env(&mut f), owner)
+            .binding_cache
+            .as_ref()
+            .unwrap()
+            .samples
+            .is_empty()
+    );
+    f.okay("IDirect3DStateBlock9::Apply", &[block]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 2);
+    assert_eq!(
+        frame(&mut env(&mut f), owner)
+            .binding_cache
+            .as_ref()
+            .unwrap()
+            .samples
+            .len(),
+        1
+    );
+}
+
+#[test]
+// spec: GFX-REC-7, GFX-REC-11, GFX-FIXED-2
+fn pixel_shader_reuse_tracks_only_read_stage_registers() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    let builds = std::cell::Cell::new(0);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 1, 3, 3]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 1, "fixed combiner is bypassed");
+
+    // ps_1_1 texbem t1, t0 reads the matrix for stage 1, but not luminance.
+    let out = f.packet(0u32);
+    let shader = f.packet([0xffff0101u32, 67, 0xb00f0001, 0xb0e40000, 0xffff]);
+    f.okay("IDirect3DDevice9::CreatePixelShader", &[d, shader, out]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShader",
+        &[d, f.m.cpu.read_u32(out).unwrap()],
+    );
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    for (slot, kind, expected) in [(0, 7, 2), (1, 22, 2), (1, 7, 3)] {
+        f.okay(
+            "IDirect3DDevice9::SetTextureStageState",
+            &[d, slot, kind, 1f32.to_bits()],
+        );
+        reuse_draw(&mut f, &[0, 1, 2], &builds);
+        assert_eq!(builds.get(), expected);
     }
 }
 
@@ -158,6 +279,37 @@ fn d3d9_reuse_invalidates_all_draw_inputs() {
         &[d, 2, 2, 1, 0, 21, 1, output, 0],
     );
     let texture = f.m.cpu.read_u32(output).unwrap();
+
+    // The initial shader only reads c0. A binding change cannot affect it.
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 1, "unused sampler");
+    // Now sample s1 and multiply by c0. Binding s0 still has no effect.
+    let sampling = f.packet([
+        0xffff0200u32,
+        0x0200001f,
+        0x90000000,
+        0xa00f0801,
+        0x03000042,
+        0x800f0000,
+        0xb0e40000,
+        0xa0e40801,
+        0x03000005,
+        0x800f0800,
+        0x80e40000,
+        0xa0e40000,
+        0xffff,
+    ]);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[d, sampling, output],
+    );
+    let sampling = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetPixelShader", &[d, sampling]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 2, "s0 is not sampled");
     let declaration = f.packet([
         [0u8, 0, 0, 0, 3, 0, 9, 0],
         [0, 0, 16, 0, 4, 0, 10, 0],
@@ -187,8 +339,8 @@ fn d3d9_reuse_invalidates_all_draw_inputs() {
     let vertex = f.m.cpu.read_u32(output).unwrap();
     for (name, args) in [
         ("SetRenderState", vec![d, 22, 1]),
-        ("SetSamplerState", vec![d, 0, 5, 2]),
-        ("SetTexture", vec![d, 0, texture]),
+        ("SetSamplerState", vec![d, 1, 5, 2]),
+        ("SetTexture", vec![d, 1, texture]),
         ("SetPixelShaderConstantF", vec![d, 0, constant, 1]),
         ("SetViewport", vec![d, viewport]),
         ("SetVertexShader", vec![d, vertex]),
@@ -371,12 +523,12 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
             clear(&mut f, 0xff000000);
             for &n in sequence {
                 f.okay("IDirect3DStateBlock9::Capture", &[block]);
-                let fingerprints = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints;
+                let fingerprints = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints();
                 f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 2]);
                 f.okay("IDirect3DStateBlock9::Apply", &[block]);
                 assert_eq!(
-                    device(&env(&mut f), d).unwrap().hot.borrow().fingerprints,
+                    device(&env(&mut f), d).unwrap().hot.borrow().fingerprints(),
                     fingerprints
                 );
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 1]);
@@ -388,10 +540,15 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
                         Operation::Draw(templates[n as usize].clone()),
                     )
                 } else {
-                    indexed(&mut env(&mut f), d, (4, 1, &[n]), |_| {
-                        builds.set(builds.get() + 1);
-                        Ok(templates[n as usize].clone())
-                    })
+                    indexed(
+                        &mut env(&mut f),
+                        d,
+                        (4, 1, &buffers::Indices::new(std::iter::once(n))),
+                        |_| {
+                            builds.set(builds.get() + 1);
+                            Ok(templates[n as usize].clone())
+                        },
+                    )
                 };
                 assert_eq!(f.finish(outcome), 0);
             }
@@ -463,9 +620,10 @@ fn d3d9_reuse_signature_prefix_rechecks_locked_streams() {
         f.okay("IDirect3DVertexBuffer9::Lock", &[buffer, 0, 0, output, 0]);
     }
     for _ in 0..2 {
-        let outcome = indexed(&mut env(&mut f), d, (4, 1, &[0, 1, 2]), |env| {
+        let indices = &buffers::Indices::new([0, 1, 2].into_iter());
+        let outcome = indexed(&mut env(&mut f), d, (4, 1, indices), |env| {
             builds.set(builds.get() + 1);
-            programmable::prepare(env, d, 4, 1, None, Some(&[0, 1, 2]), 0)
+            programmable::prepare(env, d, 4, 1, None, Some(indices), 0)
         });
         assert!(matches!(outcome, Outcome::Return(INVALID)));
         f.okay("IDirect3DVertexBuffer9::Unlock", &[buffer]);
@@ -763,4 +921,288 @@ fn mixed_target_rests_churning_up_bucket_while_steady_draws_keep_reusing() {
         "steady particles should resume full reuse: {reused_per_frame:?}"
     );
     assert_eq!(*rested_per_frame.last().unwrap(), 0);
+}
+
+// spec: GFX-REC-11
+#[test]
+fn fast_path_retains_more_than_256_distinct_states_without_thrashing() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let count = 300u32;
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    let addr = f.packet([[0u32; 5]; 3]);
+    let mut fast_per_frame = Vec::new();
+    // Frames 0..2 trigger whole-target rest; frame 3 warms the fast cache with
+    // 300 states; frames 4..5 re-probe reuse and rest again on frame 6.
+    for frame_idx in 0..7u32 {
+        if frame_idx == 6 {
+            // Binding a texture on the disabled second stage must not evict
+            // or bypass the entries warmed on frame 3.
+            f.m.ext
+                .get_mut::<State>()
+                .tables
+                .insert("IDirect3DTexture9", 0);
+            let out = f.packet(0u32);
+            f.okay(
+                "IDirect3DDevice9::CreateTexture",
+                &[d, 2, 2, 1, 0, 21, 1, out, 0],
+            );
+            let texture = f.m.cpu.read_u32(out).unwrap();
+            f.okay("IDirect3DDevice9::SetTexture", &[d, 1, texture]);
+        }
+        let before = f.m.ext.get::<State>().frames;
+        let offset = (frame_idx % 7) as f32;
+        let tri = [
+            vertex(1. + offset, 1., 0xff000000 | (frame_idx + 1)),
+            vertex(4. + offset, 1., 0xff000000 | (frame_idx + 1)),
+            vertex(1. + offset, 4., 0xff000000 | (frame_idx + 1)),
+        ];
+        f.m.cpu.write(addr, bytemuck::cast_slice(&tri)).unwrap();
+        clear(&mut f, 0xff000000);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        for i in 0..count {
+            // Distinct TEXTUREFACTOR values give 300 unique fast-path state keys per frame.
+            f.okay(
+                "IDirect3DDevice9::SetRenderState",
+                &[d, 60, 0xff00_0000 | i],
+            );
+            f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(&mut f);
+        let after = f.m.ext.get::<State>().frames;
+        fast_per_frame.push(after.fast_path_draws - before.fast_path_draws);
+    }
+    assert_eq!(
+        *fast_per_frame.last().unwrap(),
+        u64::from(count),
+        "rested target with 300 distinct states should hit fast path without thrashing: {fast_per_frame:?}"
+    );
+}
+
+// spec: GFX-REC-2, GFX-REC-11
+#[test]
+fn unlit_draws_ignore_material_and_light_changes_for_draw_keys_and_reuse() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 137, 0]); // D3DRS_LIGHTING = FALSE
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    let addr = f.packet([
+        vertex(1., 1., 0xff00ff00),
+        vertex(5., 1., 0xff00ff00),
+        vertex(1., 5., 0xff00ff00),
+    ]);
+    let mat_a = f.packet([
+        1f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 4.,
+    ]);
+    let mat_b = f.packet([
+        0f32, 1., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 8.,
+    ]);
+    let block_out = f.packet(0u32);
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_a]);
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, block_out]);
+    let block = f.m.cpu.read_u32(block_out).unwrap();
+    let unlit_key_a = draw_key(&env(&mut f), d);
+    let fp_a = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints();
+
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+
+    // Changing Material while lighting is disabled must preserve draw_key and reuse
+    // while still changing StateBlock fingerprints so Apply restores Material.
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
+    assert_eq!(draw_key(&env(&mut f), d), unlit_key_a);
+    assert_ne!(
+        device(&env(&mut f), d).unwrap().hot.borrow().fingerprints()[0],
+        fp_a[0]
+    );
+    let before = f.m.ext.get::<State>().frames;
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+    let after = f.m.ext.get::<State>().frames;
+    assert_eq!(after.reused_draws - before.reused_draws, 1);
+
+    // StateBlock::Apply must still detect the material change and restore mat_a.
+    f.okay("IDirect3DStateBlock9::Apply", &[block]);
+    assert_eq!(
+        device(&env(&mut f), d).unwrap().hot.borrow().fingerprints()[0],
+        fp_a[0]
+    );
+    f.okay("IDirect3DStateBlock9::Release", &[block]);
+
+    // When lighting is enabled, Material changes MUST change draw_key.
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 137, 1]);
+    let lit_key_a = draw_key(&env(&mut f), d);
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
+    assert_ne!(draw_key(&env(&mut f), d), lit_key_a);
+}
+
+// spec: GFX-REC-11
+#[test]
+fn fast_path_skips_oversized_triangle_fan_while_caching_small_fans() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    // 3000-triangle fan expands to 9000 u32 indices (~36 KiB) plus serialized suffix (~36 KiB),
+    // exceeding MAX_ENTRY_BYTES (64 KiB). A 2-triangle fan stays well under budget.
+    let big_primitives = 3000u32;
+    let big_vertices: Vec<[u32; 5]> = (0..big_primitives + 2)
+        .map(|i| vertex(1. + (i % 8) as f32, 1. + ((i / 8) % 8) as f32, 0xff204060))
+        .collect();
+    let big_addr = alloc(&mut env(&mut f), (big_vertices.len() * 20) as u32).unwrap();
+    f.m.cpu
+        .write(big_addr, bytemuck::cast_slice(&big_vertices))
+        .unwrap();
+    let small_addr = f.packet([[0u32; 5]; 4]);
+    let mut fast_per_frame = Vec::new();
+    for frame_idx in 0..7u32 {
+        let before = f.m.ext.get::<State>().frames;
+        let color = 0xff00_0000 | (frame_idx + 1);
+        let small = [
+            vertex(1., 1., color),
+            vertex(5., 1., color),
+            vertex(5., 5., color),
+            vertex(1., 5., color),
+        ];
+        f.m.cpu
+            .write(small_addr, bytemuck::cast_slice(&small))
+            .unwrap();
+        f.m.cpu
+            .write(big_addr, bytemuck::cast_slice(&[vertex(1., 1., color)]))
+            .unwrap();
+        clear(&mut f, 0xff000000);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        // D3DPT_TRIANGLEFAN = 6
+        f.okay(
+            "IDirect3DDevice9::DrawPrimitiveUP",
+            &[d, 6, big_primitives, big_addr, 20],
+        );
+        f.okay(
+            "IDirect3DDevice9::DrawPrimitiveUP",
+            &[d, 6, 2, small_addr, 20],
+        );
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(&mut f);
+        let after = f.m.ext.get::<State>().frames;
+        fast_per_frame.push(after.fast_path_draws - before.fast_path_draws);
+    }
+    // Only the small fan enters and hits the fast cache; the oversized fan stays out of it.
+    assert_eq!(
+        *fast_per_frame.last().unwrap(),
+        1,
+        "only the small triangle fan should hit fast cache: {fast_per_frame:?}"
+    );
+}
+
+// spec: GFX-REC-11
+#[test]
+fn draw_indexed_primitive_up_reuses_unchanged_draws_and_clears_bindings() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let vertices = [
+        [0u32, 0, 0, 1f32.to_bits(), 0xff102030],
+        [
+            1f32.to_bits(),
+            1f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+        [
+            13f32.to_bits(),
+            1f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+        [
+            1f32.to_bits(),
+            9f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+    ];
+    let v_addrs = [f.packet(vertices), f.packet(vertices)];
+    let idx_addr = f.packet([1u16, 2u16, 3u16, 0u16]);
+    let vb_out = f.packet(0u32);
+    let ib_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateVertexBuffer",
+        &[d, 80, 0, 0x44, 1, vb_out, 0],
+    );
+    f.okay(
+        "IDirect3DDevice9::CreateIndexBuffer",
+        &[d, 16, 0, 101, 1, ib_out, 0],
+    );
+    let vb = f.m.cpu.read_u32(vb_out).unwrap();
+    let ib = f.m.cpu.read_u32(ib_out).unwrap();
+
+    let run_frame = |f: &mut Fixture, v_addr: u32| {
+        clear(f, 0xff000000);
+        f.okay("IDirect3DDevice9::SetStreamSource", &[d, 0, vb, 0, 20]);
+        f.okay("IDirect3DDevice9::SetIndices", &[d, ib]);
+        f.okay(
+            "IDirect3DDevice9::DrawIndexedPrimitiveUP",
+            &[d, 4, 1, 3, 1, idx_addr, 101, v_addr, 20],
+        );
+        {
+            let e = env(f);
+            let hot = device(&e, d).unwrap().hot.borrow();
+            assert!(hot.buffers.streams[0].buffer.is_none());
+            assert!(hot.buffers.indices.is_none());
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(f);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    };
+
+    run_frame(&mut f, v_addrs[0]);
+    let first = f.m.ext.get::<State>().frames;
+    assert!(first.draw_key_hashes > 0);
+
+    run_frame(&mut f, v_addrs[1]);
+    let second = f.m.ext.get::<State>().frames;
+    assert_eq!(second.fixed_draws - first.fixed_draws, 1);
+    assert_eq!(second.draw_key_hashes, first.draw_key_hashes);
+    assert_eq!(second.eliminated_frames - first.eliminated_frames, 1);
+
+    // Mutating vertex 1 (inside minimum..minimum+vertices) invalidates the capture.
+    f.m.cpu.write_u32(v_addrs[1] + 20 + 16, 0xffff0000).unwrap();
+    run_frame(&mut f, v_addrs[1]);
+    let third = f.m.ext.get::<State>().frames;
+    assert!(third.draw_key_hashes > second.draw_key_hashes);
+}
+
+// spec: GFX-REC-1, GFX-REC-11
+#[test]
+fn indexed_up_reuse_validates_the_base_before_adding_the_first_index() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    // Both offsets land in the fixture's zero-filled code page. A byte
+    // comparison alone cannot distinguish the invalid base on the second draw.
+    let first = 0x0040_0000u32 / 32;
+    let indices = f.packet([first, first + 1, first + 2]);
+    let draw = |base| [d, 4, first, 3, 1, indices, 102, base, 32];
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::DrawIndexedPrimitiveUP", &draw(32));
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    clear(&mut f, 0xff000000);
+    let result = f.call("IDirect3DDevice9::DrawIndexedPrimitiveUP", &draw(0));
+    assert_eq!(f.finish(result), INVALID);
 }

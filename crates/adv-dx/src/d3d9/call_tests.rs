@@ -45,7 +45,8 @@ fn capture(env: &mut Env<'_>) -> Outcome {
 fn fixture(traced: bool) -> Fixture {
     let mut f = Fixture::with_native(ObjectLimits::default(), true);
     let state = f.m.ext.get_mut::<State>();
-    state.provider.present_copy = |ext, surface, _, gpu| {
+    state.provider.present_copy = |env, _, surface, _, gpu| {
+        let ext = &mut *env.ext;
         let image = (ext.get::<State>().provider.target)(ext, surface)
             .unwrap()
             .image;
@@ -54,9 +55,9 @@ fn fixture(traced: bool) -> Fixture {
         ext.get_mut::<Evidence>().frames.push(frame);
         Ok(serial)
     };
-    state.provider.present = |ext, surface, _, gpu| {
-        let copy = ext.get::<State>().provider.present_copy;
-        copy(ext, surface, None, gpu)
+    state.provider.present = |env, hwnd, surface, _, gpu| {
+        let copy = env.ext.get::<State>().provider.present_copy;
+        copy(env, hwnd, surface, None, gpu)
     };
     state.provider.presentation_serial = |_| None;
     let registry = f.m.sys.thunks.resolver_mut::<Registry>().unwrap();
@@ -236,10 +237,16 @@ fn last_recording_slot_flushes_alike_through_direct_and_traced_calls() {
             [16f32.to_bits(), 0, 0, 1f32.to_bits(), 0xff00ff00],
             [0, 12f32.to_bits(), 0, 1f32.to_bits(), 0xff0000ff],
         ]);
-        for _ in 0..4095 {
+        f.okay(
+            "IDirect3DDevice9::Clear",
+            &[this, 0, 0, 1, 0xff123456, 1f32.to_bits(), 0],
+        );
+        // Draws share one render pass. A clear in each slot would make the
+        // flush encode thousands of passes while the guest waits for it.
+        for _ in 0..4094 {
             f.okay(
-                "IDirect3DDevice9::Clear",
-                &[this, 0, 0, 1, 0xff123456, 1f32.to_bits(), 0],
+                "IDirect3DDevice9::DrawPrimitiveUP",
+                &[this, 4, 1, vertices, 20],
             );
         }
         let mut code = Asm::new(CODE);
@@ -351,7 +358,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         let tex_out = f.packet(0u32);
         f.okay(
             "IDirect3DDevice9::CreateTexture",
-            &[this, 4, 4, 1, 0, 21, 0, tex_out, 0],
+            &[this, 4, 4, 1, resources::AUTOGEN, 21, 0, tex_out, 0],
         );
         let tex = f.m.cpu.read_u32(tex_out).unwrap();
         let elements = f.packet([[0u8, 0, 0, 0, 2, 0, 0, 0], [0xff, 0, 0, 0, 17, 0, 0, 0]]);
@@ -644,6 +651,27 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
             ("IDirect3DDevice9::SetTexture", vec![this, 0, 0]),
             ("IDirect3DDevice9::SetTexture", vec![this, 0, tex]),
             ("IDirect3DDevice9::SetTexture", vec![this, 0, tex]), // redundant clean
+            (
+                "IDirect3DTexture9::GetLevelDesc",
+                vec![tex, 0, out_buf + 220],
+            ),
+            (
+                "IDirect3DTexture9::GetLevelDesc",
+                vec![tex, 1, out_buf + 220],
+            ),
+            ("IDirect3DTexture9::GetLevelDesc", vec![tex, 0, 0]),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, 0f32.to_bits()],
+            ),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, 2f32.to_bits()],
+            ),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, f32::NAN.to_bits()],
+            ),
             ("IDirect3DStateBlock9::Capture", vec![sb]),
             ("IDirect3DStateBlock9::Apply", vec![sb]),
             ("IDirect3DStateBlock9::Apply", vec![sb]), // unchanged apply
@@ -684,7 +712,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         assert_eq!(hot.shaders.textures[0], None);
         keys.push(hot.fixed.key());
         versions.push(hot.versions);
-        fingerprints.push(hot.fingerprints);
+        fingerprints.push(hot.fingerprints());
     }
 
     assert_eq!(results[0], results[1]);
@@ -742,6 +770,74 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
     let hot = d.hot.borrow();
     assert_eq!(hot.versions, v0);
     assert_eq!(hot.fixed.key(), key0);
+}
+
+// spec: GFX-REC-6, PROC-MACH-8, A64-CALL-6
+#[test]
+#[cfg(not(feature = "d3d9-counters"))]
+fn shared_bindings_transfer_repeated_slots_and_defer_final_release() {
+    use adv_cpu::body::{Body, GuestMem, Scratch, Stop};
+    let mut f = fixture(false);
+    let d = f.device;
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[d, 4, 4, 1, 0, 21, 0, out, 0],
+    );
+    let tex = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, out]);
+    let block = f.m.cpu.read_u32(out).unwrap();
+    let com = f.m.ext.get::<State>().com;
+    let id = com.identity::<Payload>(&f.m.sys.objects, tex).unwrap();
+    let counter = f.m.cpu.read_u32(tex + 4).unwrap();
+    let limit = f.m.cpu.read_u32(counter + 4).unwrap();
+    let invoke = |f: &mut Fixture, body: Body, a, b, c| {
+        let services = f.m.sys.services(&f.m.ext);
+        let mut scratch = Scratch::default();
+        let mut mem = GuestMem::for_body(&mut f.m.cpu, &mut scratch, services);
+        (body.full)(&mut mem, [a, b, c, 0, 0, 0, 0]).map(|ret| ret.value)
+    };
+    for slot in [0, 3] {
+        assert_eq!(invoke(&mut f, direct::SET_TEXTURE, d, slot, tex), Ok(0));
+    }
+    assert_eq!(
+        invoke(&mut f, direct::STATEBLOCK_CAPTURE, block, 0, 0),
+        Ok(0)
+    );
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(4));
+    for slot in [0, 3] {
+        assert_eq!(invoke(&mut f, direct::SET_TEXTURE, d, slot, 0), Ok(0));
+    }
+    // Only the first incoming reference fits. Both acquisitions must roll back.
+    f.m.cpu.write_u32(counter, limit - 3).unwrap();
+    assert_eq!(
+        invoke(&mut f, direct::STATEBLOCK_APPLY, block, 0, 0),
+        Err(Stop::Guest)
+    );
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(2));
+    assert_eq!(f.m.cpu.read_u32(counter + 4).unwrap(), limit - 2);
+    f.m.cpu.write_u32(counter, 1).unwrap();
+    assert_eq!(invoke(&mut f, direct::STATEBLOCK_APPLY, block, 0, 0), Ok(0));
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(4));
+    let mut env = stretch::tests::env(&mut f.m);
+    assert_eq!(release(&mut env, block), 0);
+    assert_eq!(release(&mut env, tex), 0);
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
+    assert_eq!(
+        invoke(&mut f, direct::SET_TEXTURE, d, 3, 0),
+        Err(Stop::Guest)
+    );
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(1));
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 3, 0]);
+    assert_eq!(com.identity::<Payload>(&f.m.sys.objects, tex), None);
+    assert_eq!(
+        invoke(&mut f, direct::SET_TEXTURE, d, 0, tex),
+        Err(Stop::Guest)
+    );
 }
 
 // spec: A64-CALL-2, A64-CALL-6, GFX-REC-1, GFX-REC-2
@@ -1017,6 +1113,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
     let sender = builder.sender(8, 8).unwrap();
     let _service = builder.start().unwrap();
     let provider = SurfaceProvider {
+        front_image: |_, _| unreachable!(),
         allocator: test_allocator(),
         dc: test_dc(),
         insert: |ext, target| {
@@ -1039,15 +1136,14 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
             *ext.get_mut::<Surfaces>().targets.get_mut(&surface).unwrap() = target;
             Ok(())
         },
-        present: |_, _, _, _| Ok(0),
-        present_copy: |_, _, _, _| Ok(0),
+        present: |_, _, _, _, _| Ok(0),
+        present_copy: |_, _, _, _, _| Ok(0),
         repeat: |_, _| Ok(0),
         presentation_serial: |_| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
         window: |_, _, _, _| Some((16, 12)),
         visible: |_, _, _, _| Some(false),
-        window_presented: |_, _| {},
         fast_forward: |_| false,
         display: |_| (16, 12, 60),
         monitor: 0x0001_0001,
@@ -1374,6 +1470,12 @@ fn direct_unavailable_options_are_reported_once_by_the_full_handler() {
     let returned: [u32; 3] = GuestPtr::new(results).read(&f.m.cpu).unwrap();
     assert_eq!(returned, [UNAVAILABLE; 3]);
     let diagnostics = f.m.ext.get::<adv_abi::ApiDiagnostics>();
+    assert!(
+        diagnostics
+            .warnings
+            .keys()
+            .any(|(_, reason)| reason.contains("Stage=0x0; Type=0x1; Value=0x8"))
+    );
     assert_eq!(diagnostics.warnings.len(), 3);
     assert_eq!(diagnostics.warnings.values().sum::<u64>(), 3);
 }

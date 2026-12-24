@@ -24,6 +24,7 @@ This user-selected image treatment is an approved exception to the default-on fe
 Each game inherits the global choice unless it has an override, including an explicit Off choice.
 Global preferences use `adv-launcher.prefs`; overrides use `adv-launcher.upscaling` in webview local storage.
 The game overlay changes the override immediately. Filtering applies only when the physical viewport enlarges the game canvas.
+Video at 720p or above bypasses super-resolution. This includes canvas-sized video a guest DirectShow renderer presents through Direct3D 9 during `Receive`. Redraws on that device keep the same treatment until the stream ends.
 The models are Anime4K Upscale Denoise L, CuNNy2 4x12 NVL, neutral ArtCNN C4F16 and k7_modernAnime FHD x2.
 Each runs once at 2x; linear resampling fits the result to the viewport.
 With upscaling off, native GPU presentation uses sharp-bilinear sampling: integer enlargement retains hard pixels, while fractional enlargement blends pixel boundaries.
@@ -31,6 +32,37 @@ With upscaling off, native GPU presentation uses sharp-bilinear sampling: intege
 ## Launcher runtime and library settings
 
 `adv-launcher.prefs` stores interface language (`auto`, Chinese, Japanese or English), playtime tracking (on), background pause (on), Ctrl behavior (hold), FPS display (off), volume (70%) and mute (off).
+Choose a style in Settings > Appearance. Desktop and phone use the same appearance preferences. Float is the default style and uses the selected accent for its background (solid, tonal, blended by default, or contrasting). Classic uses neutral surfaces. Upgrading from a version before Float became the default switches the style to Float once. The launcher remembers any subsequent selection. All styles follow the system light or dark mode unless overridden. The accent defaults to blue and can also be sky, teal, green, amber, pink, violet or graphite.
+
+The library opens without a selected game unless a link or return action targets one. Click empty grid space, press Escape or close the detail panel to clear the selection. Filtering out the selected game clears it as well. The compact player does not select a card. With no selection, an arrow key starts navigation at the first visible card.
+
+The Recently played category shows games last played less than seven days ago. The sort of the same name orders the current category without filtering it.
+
+Float opens the desktop library with the most recently played game in a compact player. Sorting and filtering do not change that choice. With no sessions, the player stays hidden. Click the player or a card to open details. Use the chevron, click empty grid space or press Escape to collapse details into the player. Click empty space again or press Escape to dismiss the player for this visit. The grid and toolbar move together unless reduced motion is enabled. A narrow window uses a sheet. On phones, the first row holds search, sorting, statistics, import and settings. Tapping search expands the field across the toolbar. The four category filters stay available below in the same frosted style as the desktop sidebar. The highlight slides between filters horizontally on phones and vertically in the sidebar unless reduced motion is enabled. When space is tight, the categories switch to icons only. The game detail keeps the launch button, favorite, settings and more actions in one row at every width. Covers fade under the navigation as the library scrolls. The compact player at the bottom identifies the last available game by cover and title. Tap the summary for details or the play button to resume. Scrolling the library dismisses the compact player at every window size.
+
+Immersive shows a featured game and a strip of covers. Swipe horizontally or use Left and Right to switch games. Open All games to search, filter or arrange the library. Escape returns to the featured game. The background follows the visible cover, with Solid, Glow, Sunbeams (default) and Type variants saved separately from Float's background.
+
+In either style, use Ctrl/Command+F or / to focus search. Enter selects the first result. Down moves keyboard focus into the results. Returning from save management restores the selected game.
+
+Collage uses the accent to choose an illustrated day or night scene. The palette previews all eight scenes in the current light or dark mode. Stickers and the player thumbnail follow each cover's aspect ratio. On phones the player shows the name of the selected game. Click the same sticker again, click empty space or press Escape to clear selection. Scrolling hides the player until scrolling stops. Clearing the selection keeps it hidden. Drag a sticker with the mouse or hold and drag on touch to change the order, including when stickers are tilted. Align stickers straightens each row without changing the order. Holding a sticker near the bottom scrolls only to the last row and its player clearance. The illustration covers that entire area during a drag.
+
+The palette reveals the new illustration from the selected swatch. During a window resize the illustration stays visible and the stickers scale together, then move into their new rows when the drag stops. Reduced motion skips the transitions, including the Immersive drawer, moving backgrounds and Collage player.
+
+Collage remembers its size separately from the grid. Use the cover size slider in Arrange or on the wide toolbar (65–155%). With pinch zoom enabled, use two fingers or Ctrl/Command plus the mouse wheel. The slider and pinch gestures preview the size continuously and save it when the gesture ends. Ctrl/Command with plus or minus also changes the size and Ctrl/Command with zero resets it.
+
+Float uses a two-column layout for settings and play statistics on wide windows. The statistics summary highlights the most-played game in the chosen period. The game menu keeps shortcuts together, beside the settings on short desktop windows and near the top of the phone drawer. The in-game controller and radial editors share their controls with the Settings pages. In the browser development server, starting an available game opens a simulated scene for testing the pause menu. No executable runs. Open `?game` to enter the first sample directly. Combine it with `?phone&game` for touch controls. Append `&cutout` for a notch or `&cutout=hole` for a camera hole. The cutout follows the top edge in portrait and the right edge in landscape. Single-game imports preview the selected VNDB thumbnail at its original aspect ratio. In the browser preview, VNDB candidates come from the in-memory sample library without a network search.
+
+The style registry in `skins.ts` pairs each skin with a shared layout and grid gap. Use `data-layout` for common layout rules and `data-skin` for palette or shape overrides. The light or dark mode and accent remain independent. Visible covers supply local hues for details and shadows when the webview allows pixel access. Hidden, missing or unreadable artwork uses the accent hue.
+
+Library covers with a width-to-height ratio of at least 1.3 span two columns when possible. Cards crop from the center and the detail view shows the full image.
+
+Card text (title and brand where available) is centered by default. All styles and layouts share the same choice of left-aligned, centered or hidden text. Players who previously hid titles keep that choice. Hiding text preserves accessible names, search and detail titles. Unavailable games are dimmed by default. Turning off dimming leaves status badges, recovery actions and launch restrictions in place.
+Settings > Advanced settings stores global overrides in `adv-launcher.prefs`: `system` holds the Windows environment and MIDI SoundFont, `tuning` the rest. A game's settings open the same page for that game; its `tuning` and `system` in `adv-launcher.game-settings` keep only what differs from the global choices. Changes apply at the next game launch.
+The Windows environment covers region and interface language, time zone, Windows version, the date and environment variables. By default the region follows the game's encoding, the time zone follows the region, and games see Windows 10 and today's date. A date offset counts whole days, from 16800 back, which stays after 1980, to 36500 ahead; the page shows the date in the game's own time zone. Variables reach only the game's programs and do not configure Hitode or Wine. A game's variables join the global ones and win when names match; a value may name another variable as `%NAME%`. An imported SF2 or SF3 SoundFont replaces the bundled MIDI bank, which still plays when the file cannot be loaded.
+Reset restores JIT with fast compilation, tiering, region linking, asynchronous compilation and the code cache. Row batching and automatic worker selection are on by default. Workers range from 0 (inline) to 64. Time skipping and audio are on, Shader Model 3 is off, and codecs use native acceleration.
+
+Settings > Debugging & diagnostics shows the latest local crash report for each game. Highlight GPU redraw regions marks the areas updated each frame. On macOS and Android, enabling the local debugger allows inspection and control from the next game launch until the launcher exits. Android accepts adb shell or root peers. Both debug switches apply at the next game launch and reset on launcher exit.
+
 Per-game settings in `adv-launcher.game-settings` override proportional scaling with integer, stretch or mobile custom aspect/zoom modes (`customAspect`, `customZoom`) and Ctrl hold with toggle mode. On mobile, selecting custom scaling also offers an interactive full-screen frame ratio editor from the pause drawer.
 Launch arguments are stored there for each executable. The launcher passes the text as typed when it starts that executable as the game's main program. An empty field keeps the default command line.
 The launcher offers Japanese (932), Simplified Chinese (936) and Traditional Chinese (950 / Big5) for game text when importing games and in per-game settings.
@@ -51,6 +83,7 @@ Cross-device save sync stores device identity, paired LAN peers, cloud settings 
 Automatic update checks default to on (`autoCheckUpdates`). The launcher checks the latest GitHub release in the foreground library at most once every 24 hours. Settings shows the installed version and offers manual checks even when automatic checks are off. A newer release is offered as a download link, and on macOS from a writable `.app` bundle it can also download, verify its hybrid Ed25519 + ML-DSA-87 signature, replace the bundle and relaunch in place.
 
 On iOS, JIT warnings are shown by default; "Don't remind me again" on the library banner persistently hides both the banner and game-launch warnings (`hideJitWarnings`).
+Settings > Storage on iOS has a switch that copies game folders into the app on import (`copyImports`, off by default because a copy takes space); it serves signatures that the system gives no access to picked folders. Copies appear under Manage game storage. The import offers the switch when the signature names another bundle identifier, when access is denied and once when the picker returns nothing; `folderAccessHintSeen` records that a folder was read in place or that the last offer was shown.
 LiveContainer folder-import guidance is shown once and records `liveContainerImportHintSeen` when displayed.
 On mobile, `hideControls` hides persistent in-game touch controls and the pull handle while playing (default off, leaving the pause menu reachable via system back on Android or left/right screen-edge swipes on iOS); its first display records `hideControlsHintSeen`.
 Reusable mobile custom key layouts (opacity, auto-dim, per-key scale, hold/toggle mode and 4-way/8-way D-pads) and per-game layout selections use `adv-launcher.key-layouts` (default off, using the standard touch controls); an active custom layout hides the default sidebars and pull handle.
@@ -58,8 +91,15 @@ Both JIT and mobile guidance choices use `adv-launcher.prefs` and survive launch
 
 The import page lists VNDB candidates for the game and links only the one the user picks; the default is no link. Searching accepts names, `v` identifiers and VNDB visual novel links, ten candidates per page.
 Searching automatically at import stays off until the user answers a one-time prompt on the first import; dismissing it keeps search manual. The choice lives in `adv-launcher.prefs` and the settings switch changes it. Only game names are sent.
-Metadata and cached thumbnails persist in `library.json`; refreshing metadata preserves the independently editable display name.
+Search and import previews use VNDB thumbnails. Settings → Cover lookup sets the cover quality for imports, links, cover selections and refreshes. High (default) keeps the original. Medium downloads the original and saves a JPEG at quality 85, fitting the longer edge within 1280 pixels without upscaling. Low requests the thumbnail directly. Original downloads are limited to 2 MiB and 16 megapixels. If downloading, processing or caching the original fails, the launcher tries the thumbnail.
+The launcher stores the image in `covers/` and its filename with the metadata in `library.json`. Refreshing preserves the independently editable display name. Existing covers stay in place until refreshed.
 Unlinking leaves the display name and game data intact and disables automatic reassociation for that entry.
+
+After selecting a VNDB work during import, use Choose cover. For an existing game use Change cover in its menu, even without a VNDB link. The picker lists distinct package fronts and digital images from the work's releases. Drag inside the frame to move it, drag an edge or corner to resize it, or use the zoom slider or a two-finger pinch. Free mode allows independent changes to width and height. Import keeps a thumbnail draft until confirmation. Changing the selected work drops the draft. Saving requests only the selected cover and applies the same relative crop to the downloaded image. Local JPEG, PNG and WebP files up to 24 MiB are processed on the device. The saved image is limited to 2 MiB.
+
+Settings → Cover lookup refreshes the filtered games by linked VNDB ID and shows their VNDB titles alongside any different display names. Batch updates skip custom covers unless Replace custom covers is selected. Search unlinked games sends those titles only on request and leaves each match for review. Choose a cover for a candidate before applying its metadata. Closing the picker returns to the selected candidate without discarding the search. Stop finishes the current request. Leaving the page stops the queue. Failed updates keep the previous art.
+
+Settings → Storage → Manage covers opens the same list. Cover files count separately from data and runtime files. Cleanup removes only unreferenced images and temporary files. Custom covers are stored separately from the VNDB link, survive unlinking and stay with archived play records. Reset cover restores the cached default or retrieves it from VNDB when needed. Browser preview changes last for the session.
 
 ## Environment variables
 
@@ -111,6 +151,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_SAMPLES` | Fixture | Unset: tests that need games skip; `tools/smoke.py` reads its game list from `smoke.json` there |
 | `ADV_SMOKE` | Fixture | The game list of `tools/smoke.py` (shape: `tools/smoke.example.json`); unset: `$ADV_SAMPLES/smoke.json` |
 | `ADV_SHELL_LOG_TEST_CHILD` | Fixture | Unset; set by the parent test |
+| `ADV_SOUND_BANK_CHILD` | Fixture | Unset; set by the parent test |
 | `ADV_STATIC_CODEC_TEST_IMAGE` | Fixture | Unset: skip the local PE fixtures. Takes a path list with a Theora and SSE MDCT image first, and an optional x87 MDCT image second. |
 | `ADV_TEST_FFMPEG` | Fixture | `ffmpeg` |
 | `ADV_TEST_GPU_BACKEND` | Fixture | Automatic; `vulkan` or `metal` |
@@ -121,7 +162,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. Unset: Wine integration tests skip and pass; set: it must be complete |
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
-| `HITODE_ANDROID_ID_SUFFIX` | Build | Unset: application ID `org.hitode.launcher`; set by `package_launcher.py --side-by-side` |
+| `HITODE_ANDROID_ID_SUFFIX` | Build | Base ID `org.hitode.launcher`. Set by `package_launcher.py --side-by-side`. Debug builds append `.dev` |
 | `VK_DRIVER_FILES` | Fixture | Unset: Vulkan loader discovers drivers. The lavapipe CI job selects its software ICD explicitly |
 
 The `adv-dx/d3d9-counters` Cargo feature adds a D3D9 work report: retained
@@ -139,9 +180,10 @@ payload bytes. Each front reports presents, published damage area in pixels,
 and successful map or lock operations. `constant_time_maps` counts the
 fixed-work paths that neither wait on GPU work nor copy or walk the resource.
 
-`adv-device/test-support` is a fixture feature enabled by the graphics crates'
-dev-dependencies. It provides frame capture, submission pauses and simulated
-device loss; builds without it omit the executor hooks.
+`adv-device/test-support` is a fixture feature enabled by dev-dependencies. For
+graphics it provides frame capture, submission pauses and simulated device loss;
+for audio it provides `adv_device::sim`, a simulated output driven by a manual
+host clock. Builds without it omit these hooks.
 
 ## adv-run options
 
@@ -195,8 +237,9 @@ It writes the final stop reason and full guest exit code even on a guest failure
 control snapshots retain `running` until execution stops. Ctrl acceleration uses the shared live key policy for
 eligible delays and stays disabled once a child process has been created.
 `--cdrom` accepts `.iso`, raw `.bin`/`.img`/`.mdf`, `.cue`, `.ccd`, `.mds` and `.nrg` images and reads
-their first data track with the shared ISO9660/Joliet reader. The program directory keeps its path
-when it lies on drive C: and otherwise takes the first unmounted letter from D: onward.
+their first data track with the shared ISO9660/Joliet reader. Programs on drive C: keep their paths.
+External game folders appear under `Games` on the first free drive from D: onward.
+Writes under `Games` go to the original game folder. The drive root is read-only.
 `--program` starts another program on the same drives instead of the EXE (WINE-SES-12): a DOS path
 on a mounted disc, such as its setup, or a host file. Without an EXE it runs on its own, as a
 disc's setup does; `--codepage auto` then reads the program, from its disc when it lies on one. `--install-dir` redirects `C:\Program Files` to the

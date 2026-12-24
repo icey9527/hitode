@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
-  import Cover from "../components/Cover.svelte";
+  import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import Icon from "../components/Icon.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
@@ -223,6 +223,12 @@
     if (ask) await ask.act();
   }
 
+  /** Names a few devices and counts the rest. */
+  function peerNames(names: string[]): string {
+    if (names.length <= 3) return names.join("、");
+    return t("{0} 等 {1} 台设备", names.slice(0, 2).join("、"), String(names.length));
+  }
+
   async function doLanSync() {
     if (busy || syncing) return;
     syncing = true;
@@ -249,11 +255,11 @@
       if (skipped && skipped.action === "skipped") {
         error = skipped.reason;
       } else if (summary.syncedPeers.length > 0) {
-        status = t("已与 {0} 同步存档", summary.syncedPeers.join("、"));
+        status = t("已与 {0} 同步存档", peerNames(summary.syncedPeers));
       } else if (summary.appliedFromInbox) {
         status = t("已应用局域网收件箱中的新存档");
       } else if (summary.unreachablePeers.length > 0) {
-        status = t("附近设备暂时离线：{0}", summary.unreachablePeers.join("、"));
+        status = t("附近设备暂时离线：{0}", peerNames(summary.unreachablePeers));
       } else {
         status = t("存档已是最新");
       }
@@ -468,7 +474,7 @@
   }}
 />
 
-{#if device.phone}<PhoneSettingsHeader />{/if}
+{#if device.phone}<PhoneSettingsHeader title={game && !importing ? t("存档") : ""} />{/if}
 <main class="scroll wrap">
   {#if !game}
     <div class="missing">
@@ -476,7 +482,7 @@
       <button class="secondary" onclick={() => nav.home()}>{t("返回游戏库")}</button>
     </div>
   {:else if importing && setsView}
-    <div class="sheet">
+    <div class="sheet import-sheet">
       <SaveImportSheet
         {gameId}
         activeSetId={setsView.activeSetId}
@@ -488,21 +494,12 @@
       />
     </div>
   {:else}
-    <div class="sheet">
+    <div class="sheet" class:game-sheet={!device.phone}>
       {#if !device.phone}
-        <div class="top">
-          <Cover {game} style="width: 34px; flex: 0 0 auto; border-radius: 5px" />
-          <div class="top-title">
-            <h1>{t("存档")}</h1>
-            <div lang="ja" class="sub ellipsis">{game.title}</div>
-          </div>
-          <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}>
-            <Icon name="close" stroke={1.5} />
-          </button>
-        </div>
+        <GameSheetHeader {game} title={t("存档")} prefix="saves" />
       {/if}
 
-      <div class="body">
+      <div class="body settings-groups section-grid">
         {#if device.phone}
           <div class="phone-title">
             <h1>{t("存档")}</h1>
@@ -1047,6 +1044,7 @@
     padding: 24px 20px calc(32px + var(--safe-bottom));
     box-sizing: border-box;
   }
+  :global(:root[data-panels="cards"]) .wrap:has(> .game-sheet) { padding: 0; }
   :global(:root[data-device="phone"]) .wrap {
     padding: 0 0 calc(24px + var(--safe-bottom));
   }
@@ -1063,17 +1061,6 @@
     background: transparent;
     border: 0;
     border-radius: 0;
-  }
-  .top {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 16px 24px;
-    border-bottom: 1px solid var(--line);
-  }
-  .top-title {
-    flex: 1;
-    min-width: 0;
   }
   .phone-title {
     margin-bottom: 4px;

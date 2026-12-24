@@ -24,9 +24,11 @@ so splitting does not change it. The frame's expected work is the larger of the
 last frame's and the work so far plus the loop's last cost. Splitting SHOULD save
 the part past 60% of the frame period that earlier splits in the frame did not.
 The period is 1/60 s, or the median interval of three frames in a row that each
-slept 2 ms to a timeout and ran a tenth longer than that. A game that limits its
-own frames and the owner's limit on spinning frames thus both set it, and any
-other frame restores 1/60 s. A held key or button removes the deadline. A helper
+slept 2 ms to a timeout of the context that completes them and ran a tenth longer
+than that. Timeout slices of a pure sleep count together even when a peer
+timer divides that sleep. A game that limits its own frames and the owner's limit on spinning
+frames thus both set it, and any other frame restores 1/60 s, as one that waits
+for the GPU while another context's timer expires. A held key or button removes the deadline. A helper
 is worth waking only for four wake latencies of work, and a split wakes the
 fewest helpers that save what it needs.
 
@@ -80,7 +82,7 @@ wake preference. Explicit lock handoffs still take precedence.
 ### PROC-MACH-6 Audio callbacks
 
 **Rule**: The host audio callback MUST NOT run guest code, take blocking locks, allocate or perform I/O. UI and execution MUST exchange data only through bounded channels and the frame mailbox.
-**Verification**: Review — the constraint covers what platform callbacks call.
+**Verification**: Test — no heap allocation inside device reads; locks, I/O and what platform callbacks call also require review.
 
 ### PROC-MACH-7 Context wait boundary
 
@@ -106,6 +108,8 @@ Held or executing computations MUST prevent idle and time skip.
 **Rule**: Clock-only polling MAY wait for the next millisecond after a streak exceeding bounded per-item loops, including two 256-key scans.
 The built-in and Wine stacks MUST share clock-poll admission and preserve their clock API results.
 Clock leaves MUST preserve guest polling observations and decline required waits before clock or poll changes.
+After a late idle wake, clock polls MAY advance the shared machine clock through elapsed ticks without sleeping again.
+A resumed poll MUST NOT report a time earlier than another context already observed on the machine clock.
 **Verification**: Test
 
 ### PROC-CLOCK-4 Frame spin

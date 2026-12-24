@@ -102,9 +102,10 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
         ..
     } = family;
     let mac = raw.supportsFamily(MTLGPUFamily::Mac2);
+    // Metal can throw std::out_of_range while reloading a binary archive in
+    // serializeToURL. Game pipelines still use the higher-level recipe cache.
     let mut features = Features::SHADER_F16
         | Features::OCCLUSION_QUERIES
-        | Features::PIPELINE_CACHE
         | Features::INDIRECT
         | Features::MULTISAMPLE
         | Features::PRESENTABLE_BUFFERS
@@ -172,7 +173,13 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
             storage_offset_alignment: if apple { 16 } else { 256 },
             sample_counts,
             tile: if apple { (32, 32) } else { (0, 0) },
+            render_area_granularity: (1, 1),
             push_constant_bytes: 0,
+            max_sampler_lod_bias: if raw.supportsFamily(MTLGPUFamily::Apple10) {
+                16.0
+            } else {
+                0.0
+            },
         },
         adapter: raw.name().to_string(),
         driver: NSProcessInfo::processInfo()

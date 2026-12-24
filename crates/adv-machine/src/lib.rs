@@ -225,6 +225,8 @@ pub struct Sys {
     offer_input: Option<(Arc<KeyState>, Arc<HeldListener>)>,
     /// Owner work per frame, which selects loop splitting (PROC-MACH-1).
     load: frame_load::FrameLoad,
+    /// The context that completed the last frame.
+    frame_context: Option<CtxId>,
     offer: Arc<PublishedOffer>,
     offer_policy: (bool, bool, bool, Option<u64>),
     pub schedule_trace: schedule_trace::ScheduleTrace,
@@ -240,6 +242,8 @@ pub struct Sys {
     peer_woke: bool,
     /// This trap queued work for a peer without requesting a handoff.
     queued_wake: bool,
+    /// Waits a signal released: host work that moves it woke a guest.
+    released_waits: u64,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
     #[cfg(test)]
@@ -806,6 +810,11 @@ impl Sys {
         self.active_contexts().any(|c| c.is_ready())
     }
 
+    /// Waits released by a signal so far, such as host work setting an event.
+    pub fn released_waits(&self) -> u64 {
+        self.released_waits
+    }
+
     fn retire_context(&mut self, id: CtxId) {
         self.objects.context_finished(id);
         if self.wakes.retire(id) {
@@ -1157,6 +1166,7 @@ impl Sys {
                 });
                 self.release_waiter(i, reason, now, signaler);
                 self.wakes.wake_as(id, now, None, priority);
+                self.released_waits += 1;
                 if self.current != id {
                     woke_peer = true;
                 }
@@ -1171,8 +1181,30 @@ impl Sys {
     /// The host slept with no ready context, until its timeout or a signal:
     /// pacing slack, not owner work (PROC-MACH-1).
     pub fn host_idle(&mut self, time: std::time::Duration, timed_out: bool) {
-        self.load.idle(time, timed_out);
+        self.load
+            .idle(time, timed_out && self.frame_context_pacing());
         self.publish_split();
+    }
+
+    /// Whether the context that completes frames slept to its own deadline.
+    /// Another context's timer may end a sleep in which this one waits for
+    /// the GPU, which says nothing about the frame rate the game wants. A
+    /// context that is ready sleeps only for the limit on spinning frames.
+    fn frame_context_pacing(&self) -> bool {
+        let Some(context) = self
+            .frame_context
+            .and_then(|id| self.contexts.get(id as usize))
+        else {
+            return false;
+        };
+        let soon = self.clock.now_us().saturating_add(sched::TICK_US);
+        match context.waiting_on() {
+            // A pure sleep has no signal to await. Other timers divide
+            // that same sleep into shorter host waits.
+            Some(Wait::Until(_)) => true,
+            Some(wait) => wait.deadline().is_some_and(|at| at <= soon),
+            None => context.is_ready(),
+        }
     }
 
     fn computed_on_owner(&mut self, helpers: Duration) {
@@ -1189,6 +1221,7 @@ impl Sys {
         if let Some(budget) = &mut self.stats.frame_budget {
             budget.mark_frame(u64::from(self.completed_frames));
         }
+        self.frame_context = Some(self.current);
         let (work, actual) = self.load.frame(std::time::Instant::now());
         if let Some(observer) = &self.frame_observer {
             observer(actual);
@@ -1337,7 +1370,13 @@ impl Sys {
                 && let Some(reason) = self.poll_wait(i, now)
             {
                 if self.scheduling.missed_signal_wakes == 0 {
-                    log::warn!("context {i}: a wait object changed without a signal");
+                    let wait = match &self.contexts[i].state {
+                        State::Blocked { wait, .. } => format!("{wait:?}"),
+                        _ => unreachable!(),
+                    };
+                    log::warn!(
+                        "context {i}: wait became ready without a signal; wait={wait}, reason={reason:?}, now_us={now}"
+                    );
                 }
                 self.scheduling.missed_signal_wakes += 1;
                 self.release_waiter(i, reason, now, None);
@@ -1502,6 +1541,24 @@ impl Sys {
         self.active_contexts()
             .filter(|c| c.is_ready())
             .all(|c| c.progress.settled())
+    }
+
+    fn begin_idle(&mut self, deadline: Option<u64>) {
+        if let Some(at) = deadline
+            && self
+                .wait_deadlines
+                .range((at, 0)..=(at, CtxId::MAX))
+                .any(|&(_, id)| {
+                    matches!(
+                        self.contexts[id as usize].waiting_on(),
+                        Some(Wait::ClockPoll(_))
+                    )
+                })
+        {
+            self.clock.idle_until_poll(at);
+        } else {
+            self.clock.begin_wait(deadline);
+        }
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -2548,6 +2605,7 @@ impl<B: Backend> Machine<B> {
             frame_observer: None,
             offer_input: None,
             load: frame_load::FrameLoad::default(),
+            frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
             pid: 0x1000,
@@ -2589,6 +2647,7 @@ impl<B: Backend> Machine<B> {
             peer_handoff: false,
             peer_woke: false,
             queued_wake: false,
+            released_waits: 0,
             quantum_armed: true,
             rr_last: None,
             #[cfg(test)]
@@ -3260,7 +3319,7 @@ impl<B: Backend> Machine<B> {
                 }
                 self.sys.trace.flush();
                 let next_deadline = self.sys.next_deadline();
-                self.sys.clock.begin_wait(next_deadline);
+                self.sys.begin_idle(next_deadline);
                 return SliceResult::Complete(RunResult::Idle { next_deadline });
             };
             let id = selection.id;
@@ -3667,7 +3726,7 @@ impl<B: Backend> Machine<B> {
             SliceResult::Yielded
         } else {
             let next_deadline = self.sys.next_deadline();
-            self.sys.clock.begin_wait(next_deadline);
+            self.sys.begin_idle(next_deadline);
             SliceResult::Complete(RunResult::Idle { next_deadline })
         }
     }

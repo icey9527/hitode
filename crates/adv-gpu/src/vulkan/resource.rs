@@ -17,14 +17,44 @@ pub(super) struct BufferCore {
     allocation: Option<Allocation>,
     pub(super) uniforms: Mutex<HashMap<u64, vk::DescriptorSet>>,
     // One descriptor covers the whole buffer for the allocation's lifetime.
-    pub(super) storage: Option<u32>,
+    pub(super) storage: OnceLock<u32>,
+}
+impl BufferCore {
+    // COPY buffers only need a heap entry if a shader performs the copy.
+    pub(super) fn storage_index(&self) -> Result<u32> {
+        self.try_storage_index(false)
+            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))
+    }
+    pub(super) fn try_storage_index(&self, optional: bool) -> Option<u32> {
+        if let Some(&index) = self.storage.get() {
+            return Some(index);
+        }
+        let Some(heap) = &self.context.heap else {
+            return Some(0);
+        };
+        let index = heap.try_insert(
+            &self.context,
+            3,
+            Some(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(self.handle)
+                    .range(self.desc.size),
+            ),
+            None,
+            optional,
+        )?;
+        if self.storage.set(index).is_err() {
+            heap.free(3, index);
+        }
+        Some(*self.storage.get().unwrap())
+    }
 }
 impl Drop for BufferCore {
     fn drop(&mut self) {
         self.context.retire(Retired::Buffer {
             handle: self.handle,
             allocation: self.allocation.take().unwrap(),
-            storage: self.storage,
+            storage: self.storage.take(),
             uniforms: self
                 .uniforms
                 .get_mut()
@@ -39,13 +69,13 @@ impl Buffer {
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
-    pub(crate) fn mapped(&self) -> Option<std::ptr::NonNull<[u8]>> {
+    pub(crate) fn mapped(&self, len: u64) -> Option<std::ptr::NonNull<[u8]>> {
         if self.0.desc.memory == Memory::Device {
             return None;
         }
         let pointer = self.0.allocation.as_ref()?.mapped_ptr()?;
         if self.0.desc.memory == Memory::Readback
-            && let Some(range) = self.noncoherent(0..self.0.desc.size)
+            && let Some(range) = self.noncoherent(0..len)
         {
             // SAFETY: the range lies in this buffer's mapped allocation.
             unsafe {
@@ -58,7 +88,7 @@ impl Buffer {
         }
         Some(std::ptr::NonNull::slice_from_raw_parts(
             pointer.cast(),
-            self.0.desc.size as usize,
+            len as usize,
         ))
     }
     pub(crate) fn flush(&self, ranges: impl IntoIterator<Item = std::ops::Range<u64>>) {
@@ -488,10 +518,9 @@ impl Image {
         if self.core.conversion.is_some() {
             info = info.push_next(&mut conversion);
         }
-        let handle = self
-            .core
-            .context
-            .result(unsafe { self.core.context.device.create_image_view(&info, None) })?;
+        let handle = self.core.context.result("image view", unsafe {
+            self.core.context.device.create_image_view(&info, None)
+        })?;
         #[cfg(feature = "counters")]
         self.core
             .context
@@ -534,6 +563,9 @@ pub(super) fn layers(desc: &ImageDesc) -> u32 {
     }
 }
 impl ImageView {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn format(&self) -> Format {
         self.0.format
     }
@@ -605,6 +637,14 @@ impl Device {
         if desc.size == 0 {
             return Err(Error::Invalid("zero buffer size".into()));
         }
+        let requested = desc.usage;
+        let mut desc = *desc;
+        if self.0.shader_copies
+            && desc.size <= u64::from(self.0.native_limits.max_storage_buffer_range)
+            && requested.intersects(BufferUsage::COPY_SRC | BufferUsage::COPY_DST)
+        {
+            desc.usage |= BufferUsage::STORAGE;
+        }
         let mut usage = vk::BufferUsageFlags::empty();
         for (public, native) in [
             (BufferUsage::VERTEX, vk::BufferUsageFlags::VERTEX_BUFFER),
@@ -619,15 +659,12 @@ impl Device {
                 usage |= native;
             }
         }
-        let handle = self.0.result_in(
-            unsafe {
-                self.0.device.create_buffer(
-                    &vk::BufferCreateInfo::default().size(desc.size).usage(usage),
-                    None,
-                )
-            },
-            &format!("buffer: {}", desc.label),
-        )?;
+        let handle = self.0.result(&format!("buffer: {}", desc.label), unsafe {
+            self.0.device.create_buffer(
+                &vk::BufferCreateInfo::default().size(desc.size).usage(usage),
+                None,
+            )
+        })?;
         #[cfg(feature = "counters")]
         self.0.creations.buffers.fetch_add(1, Ordering::Relaxed);
         let requirements = unsafe { self.0.device.get_buffer_memory_requirements(handle) };
@@ -643,7 +680,7 @@ impl Device {
                 return Err(e);
             }
         };
-        if let Err(e) = self.0.result(unsafe {
+        if let Err(e) = self.0.result("bind buffer memory", unsafe {
             self.0
                 .device
                 .bind_buffer_memory(handle, allocation.memory(), allocation.offset())
@@ -654,29 +691,16 @@ impl Device {
             self.0.free(allocation);
             return Err(e);
         }
-        let mut core = BufferCore {
+        let core = BufferCore {
             context: self.0.clone(),
             handle,
-            desc: *desc,
+            desc,
             allocation: Some(allocation),
             uniforms: Mutex::new(HashMap::new()),
-            storage: None,
+            storage: OnceLock::new(),
         };
-        if desc.usage.contains(BufferUsage::STORAGE)
-            && let Some(heap) = &self.0.heap
-        {
-            core.storage = Some(
-                heap.insert(
-                    &self.0,
-                    3,
-                    Some(
-                        vk::DescriptorBufferInfo::default()
-                            .buffer(handle)
-                            .range(desc.size),
-                    ),
-                    None,
-                )?,
-            );
+        if requested.contains(BufferUsage::STORAGE) {
+            core.storage_index()?;
         }
         Ok(crate::Buffer {
             inner: Buffer(Arc::new(core), std::sync::OnceLock::new()),
@@ -785,7 +809,7 @@ impl Device {
         }
         let handle = self
             .0
-            .result(unsafe { self.0.device.create_image(&info, None) })?;
+            .result("image", unsafe { self.0.device.create_image(&info, None) })?;
         let requirements = unsafe { self.0.device.get_image_memory_requirements(handle) };
         let allocation =
             match self
@@ -800,7 +824,7 @@ impl Device {
                     return Err(e);
                 }
             };
-        if let Err(e) = self.0.result(unsafe {
+        if let Err(e) = self.0.result("bind image memory", unsafe {
             self.0
                 .device
                 .bind_image_memory(handle, allocation.memory(), allocation.offset())
@@ -847,10 +871,9 @@ impl Device {
                 .x_chroma_offset(location)
                 .y_chroma_offset(location)
                 .chroma_filter(vk::Filter::NEAREST);
-            core.conversion =
-                Some(self.0.result(unsafe {
-                    self.0.device.create_sampler_ycbcr_conversion(&info, None)
-                })?);
+            core.conversion = Some(self.0.result("ycbcr conversion", unsafe {
+                self.0.device.create_sampler_ycbcr_conversion(&info, None)
+            })?);
         }
         Image::wrap(core)
     }
@@ -878,6 +901,13 @@ impl Device {
             Address::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
             Address::MirrorOnce => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
         };
+        let lod_bias = f32::from(desc.lod_bias) / 256.0;
+        if lod_bias != 0.0 && lod_bias.abs() > self.0.native_limits.max_sampler_lod_bias {
+            return Err(Error::Invalid(format!(
+                "sampler LOD bias {lod_bias} exceeds limit {}",
+                self.0.native_limits.max_sampler_lod_bias
+            )));
+        }
         let info = vk::SamplerCreateInfo::default()
             .min_filter(filter(desc.min))
             .mag_filter(filter(desc.mag))
@@ -889,7 +919,7 @@ impl Device {
             .address_mode_u(address(desc.address[0]))
             .address_mode_v(address(desc.address[1]))
             .address_mode_w(address(desc.address[2]))
-            .mip_lod_bias(f32::from(desc.lod_bias) / 256.0)
+            .mip_lod_bias(lod_bias)
             .min_lod(f32::from(desc.lod_min) / 256.0)
             .max_lod(f32::from(desc.lod_max) / 256.0)
             .anisotropy_enable(desc.anisotropy > 1)
@@ -905,9 +935,9 @@ impl Device {
                 BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
                 BorderColor::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
             });
-        let handle = self
-            .0
-            .result(unsafe { self.0.device.create_sampler(&info, None) })?;
+        let handle = self.0.result("sampler", unsafe {
+            self.0.device.create_sampler(&info, None)
+        })?;
         let mut core = SamplerCore {
             index: None,
             context: self.0.clone(),
@@ -953,10 +983,9 @@ impl Device {
             } else {
                 vk::QueryPipelineStatisticFlags::empty()
             });
-        let handle = self.0.result_in(
-            unsafe { self.0.device.create_query_pool(&info, None) },
-            "query pool",
-        )?;
+        let handle = self.0.result("query pool", unsafe {
+            self.0.device.create_query_pool(&info, None)
+        })?;
         let period = unsafe {
             self.0
                 .instance

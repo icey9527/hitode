@@ -9,7 +9,9 @@ use std::{
     sync::Mutex,
     time::UNIX_EPOCH,
 };
-use tauri::{AppHandle, Manager, State};
+#[cfg(not(windows))]
+use tauri::Manager;
+use tauri::{AppHandle, State};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
@@ -29,6 +31,8 @@ pub struct LibraryGame {
     pub title: String,
     #[serde(default)]
     pub vndb: Option<crate::vndb::Novel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_cover: Option<String>,
     pub folder: PathBuf,
     pub exe: String,
     pub codepage: u32,
@@ -83,6 +87,8 @@ pub struct PlayRecord {
     pub title: String,
     #[serde(default)]
     pub vndb: Option<crate::vndb::Novel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_cover: Option<String>,
     pub exe: String,
     pub codepage: u32,
     pub last_played: Option<u64>,
@@ -101,6 +107,7 @@ impl PlayRecord {
             id: game.id.clone(),
             title: game.title.clone(),
             vndb: game.vndb.clone(),
+            custom_cover: game.custom_cover.clone(),
             exe: game.exe.clone(),
             codepage: game.codepage,
             last_played: game.last_played,
@@ -125,6 +132,7 @@ pub struct Library {
     path: PathBuf,
 }
 pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
+    game.custom_cover = game.custom_cover.as_deref().map(crate::covers::url_for);
     if let Some(vndb) = &mut game.vndb
         && let Some(cover) = &mut vndb.cover
     {
@@ -133,6 +141,7 @@ pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
     game
 }
 pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
+    record.custom_cover = record.custom_cover.as_deref().map(crate::covers::url_for);
     if let Some(vndb) = &mut record.vndb
         && let Some(cover) = &mut vndb.cover
     {
@@ -151,6 +160,11 @@ fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
 
 fn normalize_game(game: &mut LibraryGame) {
     normalize_vndb_cover(&mut game.vndb);
+    game.custom_cover = game
+        .custom_cover
+        .as_deref()
+        .map(crate::covers::normalize_stored)
+        .filter(|name| crate::covers::valid_name(name));
 }
 
 fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::vndb::Novel>) -> bool {
@@ -356,6 +370,12 @@ impl Library {
                     .iter()
                     .filter_map(|r| r.vndb.as_ref()?.cover.as_deref()),
             )
+            .chain(self.games.iter().filter_map(|g| g.custom_cover.as_deref()))
+            .chain(
+                self.records
+                    .iter()
+                    .filter_map(|r| r.custom_cover.as_deref()),
+            )
             .map(crate::covers::normalize_stored)
             .filter(|name| crate::covers::valid_name(name))
             .collect()
@@ -406,8 +426,49 @@ impl Library {
     pub(crate) fn set_metadata(
         &mut self,
         id: &str,
+        novel: Option<crate::vndb::Novel>,
+        title: Option<String>,
+    ) -> io::Result<LibraryGame> {
+        self.update_artwork(id, novel, title, None)
+    }
+
+    pub(crate) fn set_custom_cover(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        adult: bool,
+    ) -> io::Result<LibraryGame> {
+        let novel = self.games[self.game(id)?].vndb.clone();
+        self.update_artwork(id, novel, None, Some((name, adult)))
+    }
+
+    pub(crate) fn refresh_cover(
+        &mut self,
+        id: &str,
+        novel: crate::vndb::Novel,
+        replace: bool,
+    ) -> io::Result<LibraryGame> {
+        let game = &self.games[self.game(id)?];
+        if game.vndb.as_ref().map(|vn| &vn.id) != Some(&novel.id)
+            || novel.cover.is_none()
+            || (!replace && game.custom_cover.is_some())
+        {
+            return Err(io::Error::other("Cover unavailable or selection changed"));
+        }
+        let adult = novel
+            .image
+            .as_ref()
+            .is_some_and(|image| image.sexual >= 1.0);
+        self.update_artwork(id, Some(novel), None, Some((None, adult)))
+    }
+
+    // Update the active image and its metadata in one library write.
+    pub(crate) fn update_artwork(
+        &mut self,
+        id: &str,
         mut novel: Option<crate::vndb::Novel>,
         title: Option<String>,
+        custom: Option<(Option<String>, bool)>,
     ) -> io::Result<LibraryGame> {
         let dir = self.data_dir().to_path_buf();
         if let Some(next) = &mut novel
@@ -429,6 +490,10 @@ impl Library {
         {
             game.nsfw = true;
         }
+        if let Some((name, adult)) = custom {
+            game.custom_cover = name;
+            game.nsfw |= adult;
+        }
         game.vndb = novel;
         if let Some(title) = title {
             game.title = title;
@@ -437,7 +502,7 @@ impl Library {
             self.games[index] = before;
             return Err(error);
         }
-        if let Some(old_cover) = old_cover {
+        for old_cover in old_cover.into_iter().chain(before.custom_cover) {
             let referenced = self.referenced_covers();
             crate::covers::remove_if_unused(&dir, &old_cover, &referenced);
         }
@@ -529,6 +594,7 @@ impl Library {
                 record.title
             },
             vndb: record.vndb,
+            custom_cover: record.custom_cover,
             folder: dir,
             exe,
             codepage: cp,
@@ -668,7 +734,7 @@ impl Library {
             self.records.insert(idx, removed);
             return Err(error);
         }
-        if let Some(old_cover) = old_cover {
+        for old_cover in old_cover.into_iter().chain(removed.custom_cover) {
             let dir = self.data_dir().to_path_buf();
             let referenced = self.referenced_covers();
             crate::covers::remove_if_unused(&dir, &old_cover, &referenced);
@@ -720,7 +786,7 @@ fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
             continue;
         }
         // An unreadable executable is not a candidate; it must not hide the others.
-        let (Ok(metadata), Ok(codepage)) = (entry.metadata(), adv_shell::detect_codepage(&path))
+        let (Ok(metadata), Ok(codepage)) = (entry.metadata(), adv_codepage::detect_file(&path))
         else {
             continue;
         };
@@ -1084,7 +1150,13 @@ pub fn library_add(
     codepage: u32,
     title: String,
 ) -> Reply<LibraryGame> {
-    reply(state.lock().unwrap().add(&folder, &exe, codepage, &title)).map(present_game)
+    let mut library = state.lock().unwrap();
+    let game = reply(library.add(&folder, &exe, codepage, &title))?;
+    #[cfg(not(windows))]
+    if let Err(error) = crate::network::joined(library.data_dir(), &game) {
+        log::warn!("network: {error}");
+    }
+    Ok(present_game(game))
 }
 #[tauri::command]
 pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<LibraryGame> {
@@ -1136,6 +1208,7 @@ pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<L
     library.save().map_err(|e| e.to_string())?;
     Ok(game)
 }
+#[cfg(not(windows))]
 /// A disc image before anything runs from it: its label and size, the
 /// programs its player would start, and the code page of the first.
 #[derive(Serialize)]
@@ -1146,6 +1219,7 @@ pub struct DiscInspection {
     programs: Vec<String>,
     codepage: u32,
 }
+#[cfg(not(windows))]
 #[tauri::command]
 pub async fn library_inspect_disc(path: PathBuf) -> Reply<DiscInspection> {
     let inspect = move || -> io::Result<DiscInspection> {
@@ -1183,11 +1257,17 @@ pub fn library_add_install(
 }
 #[tauri::command]
 pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<LibraryGame> {
+    #[cfg(windows)]
+    let removed = reply(state.lock().unwrap().remove(&id))?;
+    #[cfg(not(windows))]
     let (removed, remaining) = {
         let mut lib = state.lock().unwrap();
         let removed = reply(lib.remove(&id))?;
         (removed, lib.games.clone())
     };
+    #[cfg(windows)]
+    let _ = app;
+    #[cfg(not(windows))]
     if let Ok(data_dir) = app.path().app_data_dir() {
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = crate::saves::lock_profiles();
@@ -1249,6 +1329,42 @@ mod tests {
     }
     // spec: HOST-VNDB-1
     #[test]
+    fn custom_cover_survives_linking_archival_and_protected_refresh() {
+        let (dir, mut lib) = fixture("custom-cover");
+        let app = dir.join("app");
+        let game = lib.add(&dir, "game.exe", 932, "Display").unwrap();
+        let file = crate::covers::store(&app, "custom", "image/png", b"custom").unwrap();
+        lib.set_custom_cover(&game.id, Some(file.clone()), false)
+            .unwrap();
+        let mut vn = crate::vndb::Novel {
+            id: "v17".into(),
+            title: "Database".into(),
+            cover: Some(crate::covers::store(&app, "v17", "image/png", b"default").unwrap()),
+            ..Default::default()
+        };
+        lib.set_metadata(&game.id, Some(vn.clone()), None).unwrap();
+        assert!(lib.refresh_cover(&game.id, vn.clone(), false).is_err());
+        lib.games[0].play_seconds = 1;
+        lib.remove(&game.id).unwrap();
+        let mut lib = Library::load(app.clone()).unwrap();
+        crate::covers::prune_orphans(&app, &lib.referenced_covers()).unwrap();
+        let restored = lib.add(&dir, "game.exe", 932, "Display").unwrap();
+        assert_eq!(restored.custom_cover.as_ref(), Some(&file));
+        let path = crate::covers::directory(&app).join(&file);
+        assert!(path.is_file());
+        let cover = vn.cover.take();
+        assert!(lib.refresh_cover(&game.id, vn.clone(), true).is_err());
+        assert!(path.is_file());
+        vn.cover = cover;
+        let refreshed = lib.refresh_cover(&game.id, vn, true).unwrap();
+        assert_eq!(refreshed.title, "Display");
+        assert!(refreshed.custom_cover.is_none());
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-VNDB-1
+    #[test]
     fn metadata_round_trip_preserves_display_names_and_game_state() {
         let (dir, mut lib) = fixture("vndb");
         let game = lib.add(&dir, "game.exe", 932, "My title").unwrap();
@@ -1256,8 +1372,8 @@ mod tests {
             id: "v17".into(),
             title: "Database title".into(),
             image: Some(crate::vndb::Image {
-                thumbnail: String::new(),
                 sexual: 2.0,
+                ..Default::default()
             }),
             cover: Some("data:image/png;base64,AA==".into()),
             ..Default::default()

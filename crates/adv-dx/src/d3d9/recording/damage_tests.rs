@@ -150,6 +150,7 @@ fn check_sparse_constants(verify: bool) {
                     vertices: Arc::default(),
                     texcoords: None,
                     state: d.state,
+                    raster_key: None,
                     programmable: Some(full.clone()),
                     recording_key: d.recording_key,
                     program_key: d.program_key,
@@ -384,6 +385,21 @@ fn one_changed_quad_replays_in_order_and_clear_preserves_pixels_outside_damage()
     assert_eq!(repeated.submitted_vertices, counts.submitted_vertices);
 }
 
+// spec: GFX-REC-4, DEV-DEPTH-1
+#[test]
+fn clipping_clear_rectangles_does_not_bypass_depth_validation() {
+    let mut f = fixture();
+    bind_depth(&mut f, 16, 12);
+    for x in [0, 16] {
+        let area = f.packet([x, 0i32, x + 1, 1]);
+        let result = f.call(
+            "IDirect3DDevice9::Clear",
+            &[f.device, 1, area, 2, 0, f32::NAN.to_bits(), 0],
+        );
+        assert_eq!(f.finish(result), INVALID);
+    }
+}
+
 fn bind_depth(f: &mut Fixture, width: u32, height: u32) -> u32 {
     let output = f.packet(0u32);
     f.okay(
@@ -598,11 +614,15 @@ fn repeated_partial_clear_overwrites_its_region_without_accumulating_damage() {
         ] {
             let owner = id(&mut f);
             let target = f.target(f.back);
+            let pointer = f.device;
+            let e = env(&mut f);
+            let writes = key::outputs(&e, device(&e, pointer).unwrap());
             let outcome = record(
                 &mut env(&mut f),
                 owner,
                 Operation::Clear {
                     target,
+                    outputs: writes,
                     rectangle: Rect {
                         x,
                         y: 3,
@@ -658,7 +678,8 @@ fn rotate(f: &mut Fixture, count: usize) {
         targets,
         ..Default::default()
     });
-    f.m.ext.get_mut::<State>().provider.present = |ext, surface, damage, gpu| {
+    f.m.ext.get_mut::<State>().provider.present = |env, _, surface, damage, gpu| {
+        let ext = &mut *env.ext;
         let provider = ext.get::<State>().provider;
         let image = (provider.target)(ext, surface).unwrap().image;
         let serial = ext.get::<Presents>().serial + 1;
@@ -1203,6 +1224,44 @@ fn composite_fixture(verify: bool) -> (Fixture, Composite) {
         },
     )
 }
+// spec: GFX-COPY-1, GFX-REC-5
+#[test]
+fn stretched_mip_reads_track_the_selected_level_across_frames() {
+    let mut f = fixture();
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[f.device, 16, 12, 2, 1, 21, 0, out, 0],
+    );
+    let texture = f.m.cpu.read_u32(out).unwrap();
+    let [base, mip] = [0, 1].map(|level| {
+        f.okay("IDirect3DTexture9::GetSurfaceLevel", &[texture, level, out]);
+        f.m.cpu.read_u32(out).unwrap()
+    });
+    for color in [0xff112233u32, 0xff445566] {
+        f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, mip]);
+        clear(&mut f, color);
+        f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
+        f.okay(
+            "IDirect3DDevice9::StretchRect",
+            &[f.device, mip, 0, f.back, 0, 1],
+        );
+        present(&mut f);
+        for &pixel in latest(&mut f).as_chunks::<4>().0 {
+            assert_eq!(pixel, color.to_le_bytes());
+        }
+    }
+    let result = f.call(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, mip, 0, base, 0, 1],
+    );
+    assert_eq!(f.finish(result), UNAVAILABLE);
+}
+
 /// A 64x48 render-target texture and its surface.
 fn layer(f: &mut Fixture) -> (u32, u32) {
     let output = f.packet([0u32; 2]);
@@ -2092,6 +2151,7 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                         },
                         filter: Filter::Linear,
                         resources,
+                        levels: [0; 2],
                     };
                     assert!(matches!(
                         record(&mut env(&mut f), owner, operation),
@@ -2716,6 +2776,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 region: full_rt,
                 filter: Filter::Nearest,
                 resources: snap_res,
+                levels: [0; 2],
             };
             assert!(matches!(
                 record(&mut env(&mut f), owner, copy_snap),
@@ -2723,7 +2784,10 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             ));
             // #1: partial clear of logical 16x12 view inside 32x24 padded RT.
             f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt]);
+            let pointer = f.device;
+            let e = env(&mut f);
             let clear_op = Operation::Clear {
+                outputs: key::outputs(&e, device(&e, pointer).unwrap()),
                 target: f.target(rt),
                 rectangle: view,
                 color: Some([
@@ -2781,6 +2845,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 region: view,
                 filter: Filter::Nearest,
                 resources: back_res,
+                levels: [0; 2],
             };
             assert!(matches!(
                 record(&mut env(&mut f), owner, copy_back),

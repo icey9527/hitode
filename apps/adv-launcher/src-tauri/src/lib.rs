@@ -17,10 +17,11 @@ mod drive;
 #[cfg_attr(target_os = "ios", path = "game_ios.rs")]
 mod game;
 mod game_storage;
+#[cfg(not(windows))]
 mod gamepad;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod gamepad_apple;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(any(desktop, mobile))]
 mod haptics;
 #[cfg(target_os = "ios")]
 mod jit_ios;
@@ -29,23 +30,33 @@ mod library;
 mod menu;
 #[cfg(mobile)]
 mod mobile_view;
+#[cfg(not(windows))]
+mod network;
+#[cfg(not(windows))]
 pub mod overlay;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod play;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod radial;
+#[cfg(not(windows))]
 mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;
 mod report;
+#[cfg(not(windows))]
 mod save_archive;
+#[cfg(not(windows))]
 mod save_sets;
+#[cfg(not(windows))]
 mod save_sync;
+#[cfg(not(windows))]
 mod saves;
 mod screenshot;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(any(desktop, mobile))]
 mod settings;
+#[cfg(not(windows))]
 mod sync_cloud;
+#[cfg(not(windows))]
 mod sync_lan;
 mod update;
 mod vndb;
@@ -68,6 +79,7 @@ struct HostInfo {
     pen_air_actions: bool,
     /// An iPad, where Apple Pencil can double tap and squeeze.
     pencil_shortcuts: bool,
+    signed_for_another_app: bool,
 }
 
 #[tauri::command]
@@ -88,6 +100,10 @@ fn host_info() -> HostInfo {
         pencil_shortcuts: game::is_ipad(),
         #[cfg(not(target_os = "ios"))]
         pencil_shortcuts: false,
+        #[cfg(target_os = "ios")]
+        signed_for_another_app: jit_ios::signed_for_another_app(),
+        #[cfg(not(target_os = "ios"))]
+        signed_for_another_app: false,
     }
 }
 
@@ -116,36 +132,42 @@ pub fn run() {
         game::prepare_jit();
     }
     let builder = tauri::Builder::default()
-        .manage(overlay::OverlayState::default())
         .manage(game_storage::Activity::default())
-        .manage(sync_lan::LanRuntime::default())
         .plugin(tauri_plugin_opener::init())
-        .register_uri_scheme_protocol("cover", |ctx, request| {
-            use tauri::Manager;
-            let response = ctx
-                .app_handle()
-                .path()
-                .app_data_dir()
-                .ok()
-                .and_then(|dir| covers::read_for_protocol(&dir, request.uri().path()))
-                .map(|(mime, bytes)| {
-                    tauri::http::Response::builder()
-                        .status(200)
-                        .header(tauri::http::header::CONTENT_TYPE, mime)
-                        .header(
-                            tauri::http::header::CACHE_CONTROL,
-                            "public, max-age=31536000, immutable",
-                        )
-                        .body(bytes)
+        .register_asynchronous_uri_scheme_protocol("cover", |ctx, request, responder| {
+            // File reads can block the webview thread when a refresh replaces
+            // several visible covers. Only the owned handle crosses threads.
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                use tauri::Manager;
+                let response = app
+                    .path()
+                    .app_data_dir()
+                    .ok()
+                    .and_then(|dir| covers::read_for_protocol(&dir, request.uri().path()))
+                    .map(|(mime, bytes)| {
+                        tauri::http::Response::builder()
+                            .status(200)
+                            .header(tauri::http::header::CONTENT_TYPE, mime)
+                            .header(
+                                tauri::http::header::CACHE_CONTROL,
+                                "public, max-age=31536000, immutable",
+                            )
+                            .body(bytes)
+                    });
+                responder.respond(match response {
+                    Some(Ok(reply)) => reply,
+                    _ => tauri::http::Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap(),
                 });
-            match response {
-                Some(Ok(reply)) => reply,
-                _ => tauri::http::Response::builder()
-                    .status(404)
-                    .body(Vec::new())
-                    .unwrap(),
-            }
+            });
         });
+    #[cfg(not(windows))]
+    let builder = builder
+        .manage(overlay::OverlayState::default())
+        .manage(sync_lan::LanRuntime::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_storage::init());
     let builder = builder.setup(|app| {
@@ -155,8 +177,10 @@ pub fn run() {
         let data_dir = app.path().app_data_dir()?;
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         drive::apply_pending_reset(app.handle());
+        #[cfg(not(windows))]
         gamepad::init(app.handle().clone(), &data_dir);
         app.manage(std::sync::Mutex::new(library::Library::load(data_dir)?));
+        #[cfg(not(windows))]
         sync_lan::init_runtime(app.handle());
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(adv_shell::Execution::new(distribution::path(
@@ -164,11 +188,8 @@ pub fn run() {
         ))?);
         game_storage::startup_maintenance(app.handle());
         #[cfg(desktop)]
-        {
-            let menu = menu::build(app.handle())?;
-            if cfg!(target_os = "macos") {
-                app.set_menu(menu)?;
-            }
+        if cfg!(target_os = "macos") {
+            app.set_menu(menu::build(app.handle())?)?;
         }
         #[cfg(target_os = "macos")]
         chrome::setup(app)?;
@@ -215,6 +236,11 @@ pub fn run() {
                 library::library_list,
                 vndb::vndb_search,
                 vndb::vndb_apply,
+                vndb::vndb_covers,
+                vndb::vndb_cover_source,
+                vndb::cover_set,
+                vndb::cover_current,
+                vndb::vndb_refresh_cover,
                 vndb::vndb_unlink,
                 update::check_update,
                 update::install_update,
@@ -236,8 +262,24 @@ pub fn run() {
                 game::game_lock_ctrl,
                 game::game_mouse_button,
                 game::game_wheel,
+                network::network_servers,
+                network::network_save_server,
+                network::network_remove_server,
+                network::network_browse,
+                network::network_add,
+                network::network_cancel,
+                network::network_games,
+                network::network_free,
+                network::network_download,
+                network::network_set_limit,
+                network::saves::network_send_saves,
+                network::saves::network_sync_saves,
+                network::saves::network_unsent,
+                network::saves::network_saves_conflict,
+                network::saves::network_resolve_saves,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
+                game_storage::cover_orphans,
                 game_storage::clear_game_cache,
                 game_storage::clear_single_game_cache,
                 game_storage::list_imported_files,
@@ -323,7 +365,61 @@ pub fn run() {
                 sync_cloud::save_sync_resolve_conflict_cloud,
                 sync_cloud::save_sync_resolve_compat_cloud
             ]);
-    #[cfg(all(desktop, not(target_os = "macos")))]
+    #[cfg(windows)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        host_info,
+        post_text,
+        settings::pick_game_file,
+        settings::font_families,
+        settings::read_font_file,
+        haptics::haptic_tick,
+        report::report_base,
+        report::save_report,
+        report::report_json,
+        menu::set_pause_available,
+        menu::set_menu_language,
+        library::library_pick_folder,
+        library::library_list,
+        vndb::vndb_search,
+        vndb::vndb_apply,
+        vndb::vndb_covers,
+        vndb::vndb_cover_source,
+        vndb::cover_set,
+        vndb::cover_current,
+        vndb::vndb_refresh_cover,
+        vndb::vndb_unlink,
+        update::check_update,
+        update::install_update,
+        library::set_tracking,
+        library::library_inspect,
+        library::library_scan,
+        library::library_add,
+        library::library_add_install,
+        library::library_update,
+        library::library_remove,
+        library::library_restore,
+        library::library_records,
+        library::library_reimport,
+        library::library_delete_record,
+        library::library_reorder,
+        game_storage::list_game_copies,
+        game_storage::storage_summary,
+        game_storage::cover_orphans,
+        game_storage::clear_game_cache,
+        game_storage::clear_single_game_cache,
+        game_storage::list_imported_files,
+        game_storage::delete_imported_file,
+        game_storage::game_file_location,
+        game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
+        game_storage::delete_game_copy,
+        game_storage::export_game_copy,
+        game_storage::use_game_copy,
+        library::reveal_path,
+    ]);
+    #[cfg(all(desktop, not(windows), not(target_os = "macos")))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
         post_text,
@@ -337,6 +433,11 @@ pub fn run() {
         library::library_list,
         vndb::vndb_search,
         vndb::vndb_apply,
+        vndb::vndb_covers,
+        vndb::vndb_cover_source,
+        vndb::cover_set,
+        vndb::cover_current,
+        vndb::vndb_refresh_cover,
         vndb::vndb_unlink,
         update::check_update,
         update::install_update,
@@ -353,8 +454,24 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::saves::network_send_saves,
+        network::saves::network_sync_saves,
+        network::saves::network_unsent,
+        network::saves::network_saves_conflict,
+        network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
+        game_storage::cover_orphans,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -471,6 +588,11 @@ pub fn run() {
         library::library_list,
         vndb::vndb_search,
         vndb::vndb_apply,
+        vndb::vndb_covers,
+        vndb::vndb_cover_source,
+        vndb::cover_set,
+        vndb::cover_current,
+        vndb::vndb_refresh_cover,
         vndb::vndb_unlink,
         update::check_update,
         update::install_update,
@@ -488,8 +610,24 @@ pub fn run() {
         library::library_delete_record,
         haptics::haptic_tick,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::saves::network_send_saves,
+        network::saves::network_sync_saves,
+        network::saves::network_unsent,
+        network::saves::network_saves_conflict,
+        network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
+        game_storage::cover_orphans,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -619,6 +757,11 @@ pub fn run() {
         library::library_list,
         vndb::vndb_search,
         vndb::vndb_apply,
+        vndb::vndb_covers,
+        vndb::vndb_cover_source,
+        vndb::cover_set,
+        vndb::cover_current,
+        vndb::vndb_refresh_cover,
         vndb::vndb_unlink,
         update::check_update,
         update::install_update,
@@ -636,8 +779,24 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::saves::network_send_saves,
+        network::saves::network_sync_saves,
+        network::saves::network_unsent,
+        network::saves::network_saves_conflict,
+        network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
+        game_storage::cover_orphans,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,

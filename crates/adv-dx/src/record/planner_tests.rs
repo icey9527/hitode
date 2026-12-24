@@ -51,7 +51,7 @@ fn readback_retires_only_the_observed_version_and_its_inputs() {
     recording.admit(draw(12, 3, VIEW, &[source], &[(output, true)]));
     recording.admit(draw(13, 1, VIEW, &[], &[(source, true)]));
 
-    let plan = recording.plan(Reason::Readback(output));
+    let plan = recording.plan(Reason::Readback(output), (1, 1));
     let payloads = |plan: &Plan<_>, recording: &Recording<_>| {
         (recording.cursor.ops..recording.commands.len())
             .filter_map(|n| plan.at(recording, n).map(|step| *step.payload))
@@ -67,7 +67,7 @@ fn readback_retires_only_the_observed_version_and_its_inputs() {
     );
     recording.end(Some(plan));
 
-    let plan = recording.plan(Reason::Wait);
+    let plan = recording.plan(Reason::Wait, (1, 1));
     assert_eq!(payloads(&plan, &recording), [11, 13]);
     assert!(!recording.observes(output, false));
 
@@ -85,7 +85,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     let last = Rect { x: 112, ..first };
     let reason = Reason::Present {
         slot: 1,
-        verify: false,
+        full: false,
     };
     let record_frame = |recording: &mut Recording<_>, value| {
         let mut clear = draw(1, 1, VIEW, &[], &[]);
@@ -98,7 +98,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
         recording.admit(draw(value, 1, last, &[], &[(output, false)]));
     };
     record_frame(&mut recording, 10);
-    let plan = recording.plan(reason);
+    let plan = recording.plan(reason, (1, 1));
     recording.retire(
         &plan,
         Cursor {
@@ -110,7 +110,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     recording.finish(0, Some(1));
 
     record_frame(&mut recording, 20);
-    let plan = recording.plan(reason);
+    let plan = recording.plan(reason, (1, 1));
     let clipped = plan.at(&recording, 0).unwrap().scissors.unwrap();
     assert_eq!(clipped.len(), 2);
     recording.retire(
@@ -135,4 +135,37 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     assert!(plan.at(&recording, 0).is_none());
     assert_eq!(*plan.at(&recording, 1).unwrap().payload, 20);
     assert_eq!(recording.cursor.scissors, 0);
+}
+
+// spec: GFX-REC-2 GFX-REC-5 GFX-REC-13
+#[test]
+fn shared_reads_stop_at_writes_and_keep_earlier_readers_ordered() {
+    let mut recording = Recording::default();
+    let [a, b, first, second] = [key(1), key(2), key(3), key(4)];
+    let sources = [a, b, ResourceKey(a.0, 1, 0)];
+    let writes = [(first, false)];
+    let read = || draw(10, 3, VIEW, &sources, &writes);
+    let before = recording
+        .damage
+        .read_set(&read().effects, &recording.contents)
+        .unwrap();
+    recording.admit(read());
+    recording.admit(read());
+    assert!(recording.can_merge(0, 1));
+    let repeat = recording
+        .damage
+        .read_set(&read().effects, &recording.contents)
+        .unwrap();
+    assert!(Arc::ptr_eq(&before, &repeat));
+
+    recording.admit(draw(11, 2, VIEW, &[], &[(b, true)]));
+    recording.admit(draw(10, 4, VIEW, &sources, &[(second, true)]));
+    assert_ne!(
+        recording.command_identities[0],
+        recording.command_identities[3]
+    );
+    let plan = recording.plan(Reason::Readback(second), (1, 1));
+    for i in 0..4 {
+        assert!(plan.at(&recording, i).is_some());
+    }
 }

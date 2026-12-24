@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { libraryOnly } from "../lib/bridge";
+  import { MediaQuery } from "svelte/reactivity";
+  import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
@@ -14,6 +17,7 @@
     onclose: () => void;
     /** The dialogs open from the page, so the menu can close under them. */
     onvndb: () => void;
+    oncover: () => void;
     onrename: () => void;
     onremove: (copy: GameCopy | null) => Promise<void> | void;
     /** Fixed viewport anchor for a card right-click menu. */
@@ -28,6 +32,7 @@
     game,
     onclose,
     onvndb,
+    oncover,
     onrename,
     onremove,
     position = null,
@@ -36,6 +41,7 @@
     onsettings,
   }: Props = $props();
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
   let deleteCopy = $state(false);
@@ -93,7 +99,9 @@
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
       e.preventDefault();
-      onclose();
+      if (removing) return;
+      if (confirming) confirming = false;
+      else onclose();
       return;
     }
     const list = items();
@@ -136,13 +144,16 @@
   tabindex="-1"
   bind:this={menu}
   {onkeydown}
+  transition:fly={{ y: -4, duration: reduced.current ? 0 : 140 }}
 >
   {#if !confirming}
     {#if onlaunch}
-      <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(onlaunch)}>
-        <span class="ic"><Icon name="play" size={14} /></span>
-        <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
-      </button>
+      {#if !libraryOnly}
+        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(onlaunch)}>
+          <span class="ic"><Icon name="play" size={14} /></span>
+          <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
+        </button>
+      {/if}
       <button class="mi" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
         <span class="ic">
           <svg width="15" height="15" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
@@ -164,7 +175,14 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
-    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
+    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={oncover}>
+      <span class="ic"><Icon name="image" size={15} /></span>
+      <span>{t("更换封面")}</span>
+    </button>
+    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}>
+      <span class="ic vndb-tag" aria-hidden="true">VN</span>
+      <span>VNDB {t("搜索／关联资料…")}</span>
+    </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
       <span>{t("编辑标题…")}</span>
@@ -217,7 +235,19 @@
     display: flex;
     flex-direction: column;
     outline: none;
-    animation: pop 0.14s ease-out;
+  }
+  :global([data-layout="floating"]) .menu {
+    background: var(--panel);
+    border-radius: 24px;
+    padding: 10px;
+    max-height: calc(100vh - 28px);
+    overflow-y: auto;
+    box-shadow: var(--shadow);
+  }
+  :global([data-layout="floating"]) .menu:not(.fixed) {
+    top: auto;
+    bottom: calc(100% + 10px);
+    right: 0;
   }
   .menu.fixed {
     position: fixed;
@@ -251,8 +281,19 @@
   }
   .mi .ic {
     flex: 0 0 auto;
+    width: 16px;
     display: grid;
+    place-items: center;
     color: var(--fg2);
+  }
+  .vndb-tag {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    padding: 2px 0;
+    border-radius: 3px;
+    border: 1.2px solid currentColor;
   }
   .mi:hover:not(:disabled) {
     background: var(--hover);
@@ -277,6 +318,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
+    transition: opacity 0.15s ease;
   }
   .ck.on {
     opacity: 1;

@@ -279,6 +279,20 @@ pub struct RenderPipeline {
 }
 
 #[cfg(feature = "backend")]
+impl RenderPipeline {
+    /// Whether two compact draws can share the backend's pass setup.
+    pub fn can_share_pass(&self, next: &Self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            let _ = next;
+            true
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        self.inner.can_share_pass(&next.inner)
+    }
+}
+
+#[cfg(feature = "backend")]
 #[derive(Clone)]
 pub struct ComputePipeline {
     #[allow(dead_code)] // read by the backends
@@ -286,8 +300,9 @@ pub struct ComputePipeline {
 }
 
 /// Driver pipeline binaries keyed by our own pipeline identity. Vulkan uses a
-/// `VkPipelineCache`, Metal a binary archive. Data from another driver version
-/// is discarded on load, never trusted.
+/// `VkPipelineCache`. Metal currently reports no driver-cache capability and
+/// returns an empty payload. Higher-level pipeline recipe persistence remains
+/// available to callers independently of driver binaries.
 #[cfg(feature = "backend")]
 pub struct PipelineCache {
     #[allow(dead_code)] // read by the backends

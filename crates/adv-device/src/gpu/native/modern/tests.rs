@@ -54,7 +54,7 @@ fn target(gpu: &Gpu, width: u32, height: u32, format: Format) -> Image {
         format,
         1,
         1,
-        Usage::COLOR | Usage::COPY_SRC,
+        Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST,
     )
 }
 
@@ -165,6 +165,114 @@ fn read_image(gpu: &mut Gpu, image: &Image, mip: u32, bpp: u32) -> Vec<u8> {
         .unwrap();
     synchronize(gpu);
     mapped(&buffer)[..(pitch * rows) as usize].to_vec()
+}
+
+// spec: GFX-PASS-2 GFX-CAP-4
+#[test]
+fn modern_runs_stop_at_attachment_changes_clears_and_queries() {
+    use crate::gpu::native::{pass, resources::tests::open, stream};
+
+    let Some((mut gpu, _queue, consumer)) = open() else {
+        return;
+    };
+    let texture = image(&gpu, 4, 4, Format::Rgba8Unorm, 1, 2, Usage::COLOR);
+    let view = |mip| {
+        texture
+            .create_view(&ViewDesc {
+                format: None,
+                dimension: None,
+                mips: mip..mip + 1,
+                layers: 0..1,
+                plane: 0,
+            })
+            .unwrap()
+    };
+    let mut attachment = color(&texture, Load::Load);
+    attachment.view = view(0);
+    let mut first = draw(
+        2,
+        2,
+        shader(TRIANGLE, Stage::Vertex),
+        shader(WHITE, Stage::Fragment),
+        [attachment],
+    );
+    simple(&mut gpu, first.clone());
+    first.scissor.w = 1;
+    simple(&mut gpu, first.clone());
+    first.colors[0].view = view(1);
+    simple(&mut gpu, first.clone());
+    first.colors[0].load = Load::Clear([0.; 4]);
+    simple(&mut gpu, first.clone());
+    first.colors[0].load = Load::Load;
+    simple(&mut gpu, first.clone());
+    first.occlusion = Some(QuerySlot {
+        set: Arc::new(
+            gpu.device()
+                .create_query_set(QueryKind::Occlusion, 1)
+                .unwrap(),
+        ),
+        index: 0,
+    });
+    simple(&mut gpu, first);
+    gpu.flush().unwrap();
+    let stream::Next::Chunk(chunk) = consumer.next() else {
+        panic!("expected draws")
+    };
+    // Device setup may have queued the default texture upload first.
+    let start = chunk
+        .commands
+        .iter()
+        .position(|c| matches!(c, stream::Command::DrawModern(..)))
+        .unwrap();
+    let commands = &chunk.commands[start..];
+    assert_eq!(pass::modern_run(commands), 2);
+    for start in 1..5 {
+        assert_eq!(pass::modern_run(&commands[start..]), 1);
+    }
+}
+
+// spec: GFX-REC-7 GFX-CAP-4
+#[test]
+fn modern_run_rebinds_captured_storage_ranges_and_scissors() {
+    let Some(mut gpu) = executor() else { return };
+    let image = target(&gpu, 2, 1, Format::Rgba8Unorm);
+    let fragment = shader(
+        "
+        @group(3) @binding(0) var<storage, read> data: array<u32>;
+        @fragment fn main() -> @location(0) vec4<f32> {
+            return vec4(f32(data[0]) / 255., f32(arrayLength(&data)) / 255., 0., 1.);
+        }
+    ",
+        Stage::Fragment,
+    );
+    let mut render = draw(
+        2,
+        1,
+        shader(TRIANGLE, Stage::Vertex),
+        fragment,
+        [color(&image, Load::Load)],
+    );
+    render.scissor.w = 1;
+    for x in 0..2 {
+        render.scissor.x = x;
+        let window = gpu
+            .capture_window(4 * (x + 1), |bytes| {
+                bytes.fill(0);
+                bytes[..4].copy_from_slice(&(17 + x).to_ne_bytes());
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let mut bindings = SlotBindings::default();
+        bindings
+            .storage
+            .set(0, StorageBinding::Window(BufferWindow::Captured(window)));
+        gpu.draw_modern(render.clone(), &SlotBindings::default(), &bindings)
+            .unwrap();
+    }
+    assert_eq!(
+        read_image(&mut gpu, &image, 0, 4),
+        [17, 1, 0, 255, 18, 2, 0, 255]
+    );
 }
 
 // spec: GFX-CAP-5
@@ -393,7 +501,7 @@ fn pixel_probe_standard_multisample_resolve_and_load() {
             Format::Rgba8Unorm,
             samples,
             1,
-            Usage::COLOR | Usage::SAMPLED,
+            Usage::COLOR | Usage::SAMPLED | Usage::COPY_SRC,
         );
         let mut draw_msaa = draw(
             17,
@@ -920,11 +1028,27 @@ fn sample(
         .collect()
 }
 
+fn srgb_code(linear: f32) -> f32 {
+    255. * if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1. / 2.4) - 0.055
+    }
+}
+
 fn compare_samples(name: &str, actual: &[f32], tolerance: f32) {
     for (p, values) in oracle(name, 0).enumerate() {
         for (c, expected) in values.split(',').enumerate() {
             let expected = f32::from_bits(bits(expected));
             let got = actual[p * 4 + c];
+            if name.starts_with("srgb-") && c < 3 {
+                // The decoding tolerance is half a code before decoding.
+                assert!(
+                    (srgb_code(got) - srgb_code(expected)).abs() <= 0.5,
+                    "{name}[{p}][{c}] = {got}; expected {expected}"
+                );
+                continue;
+            }
             if tolerance == 0. && name.starts_with("bc") {
                 // Compare the decoded UNORM8 code. Division by 255 and
                 // multiplication by its reciprocal can differ by one float ULP.
@@ -1026,7 +1150,7 @@ fn sampling_probe_address_srgb_and_compression() {
         } else {
             format!("+{phase}")
         };
-        compare_samples(&format!("srgb-decode-texel-4i{phase}"), &actual, 0.5 / 255.);
+        compare_samples(&format!("srgb-decode-texel-4i{phase}"), &actual, 0.);
     }
     let two = image(
         &gpu,
@@ -1147,6 +1271,12 @@ fn sampling_probe_address_srgb_and_compression() {
     return textureLoad(tex, vec2(i%4, i/4), 0);
 }";
         let actual = sample(&mut gpu, tex.image().view().clone(), None, source, 16);
+        // Adreno interpolates BC1 endpoints with an error of up to two codes.
+        let tolerance = if cfg!(target_os = "android") && format == Format::Bc1Unorm {
+            2.1 / 255.
+        } else {
+            tolerance
+        };
         compare_samples(name, &actual, tolerance);
     }
 }
@@ -1443,16 +1573,16 @@ fn sampling_probe_comparison_depth_and_stencil() {
             Filter::Nearest,
             Compare::Less,
             33,
-            "0.25",
-            "floor(p.x)/32.",
+            "min(p.x, 0.25)",
+            "floor(p.x) * 0.03125",
         ),
         (
             "cmp-point-lessequal-ref=i/32-at-texel0",
             Filter::Nearest,
             Compare::LessEqual,
             33,
-            "0.25",
-            "floor(p.x)/32.",
+            "min(p.x, 0.25)",
+            "floor(p.x) * 0.03125",
         ),
         (
             "cmp-linear-less-ref0.5-u=(i)/64",
@@ -1463,6 +1593,8 @@ fn sampling_probe_comparison_depth_and_stencil() {
             "0.5",
         ),
     ] {
+        // The point coordinate depends on the pixel: Adreno evaluates the
+        // comparison once when every coordinate is a constant.
         let lookup = if filter == Filter::Linear {
             // The Metal comparison sampler quantizes the filtered result to
             // UNORM8. Point comparisons and linear weights reproduce D3D's
@@ -1777,7 +1909,13 @@ fn sampling_probe_mip_selection_and_clamp() {
         let actual = sample(&mut gpu, mips.view().clone(), Some(sampler), &source, 56);
         let epsilon = if filter == Filter::Linear {
             // D3D11.3 §7.18.16.2 allows filtering at the format's precision.
-            1. / 255.
+            // Adreno rounds the level fraction of a gradient to a quarter,
+            // an eighth of the 32 codes between levels.
+            if cfg!(target_os = "android") {
+                5. / 255.
+            } else {
+                1. / 255.
+            }
         } else {
             f32::EPSILON
         };

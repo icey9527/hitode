@@ -9,9 +9,18 @@ pub(super) type Cache = crate::record::reuse::Cache<Id, Entry>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Mode {
-    Indexed,
+    Indexed(u32),
+    IndexedUp(u32, u32),
     Up(u32),
     Bound(u32),
+}
+impl Mode {
+    fn is_up(self) -> bool {
+        matches!(self, Self::Up(_) | Self::IndexedUp(_, _))
+    }
+    fn indexed_up(self) -> bool {
+        matches!(self, Self::IndexedUp(_, _))
+    }
 }
 
 type SampleBinding = (usize, Id, u32, ImageId, u8);
@@ -19,7 +28,7 @@ type SampleBinding = (usize, Id, u32, ImageId, u8);
 #[derive(PartialEq, Eq, Hash)]
 struct Signature {
     request: (i32, u32, Mode),
-    state: [u128; 15],
+    state: [u128; 8],
     target: (Option<Id>, Option<Id>, key::TargetKey),
     textures: SmallVec<[SampleBinding; 2]>,
     reads: SmallVec<[(Option<u128>, bool); 4]>,
@@ -29,7 +38,7 @@ pub(super) struct Entry {
     signature: Arc<Signature>,
     index_key: u128,
     content_key: u64,
-    indices: Arc<[u32]>,
+    indices: Option<adv_device::gpu::IndexBytes>,
     prepared: Arc<key::Prepared>,
     spans: Arc<fixed::CapturedSpans>,
     pub saved: std::sync::OnceLock<Saved>,
@@ -67,7 +76,7 @@ fn signature(
     {
         return Err(INVALID);
     }
-    if !matches!(request.2, Mode::Up(_)) {
+    if !request.2.is_up() {
         for stream in hot.buffers.streams.iter().filter_map(|s| s.buffer) {
             let Some(Payload::Buffer(b)) = com(env).get_identity(&env.sys.objects, stream) else {
                 return Err(INVALID);
@@ -77,6 +86,9 @@ fn signature(
             }
         }
     }
+    if d.secondary_render_target.is_some() {
+        return Err(INVALID);
+    }
     let target = targets::draw_target_of(env, d)?;
     let target = if hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0 {
         depth::attach(env, pointer, target)?
@@ -85,7 +97,8 @@ fn signature(
     };
     let mut textures = SmallVec::new();
     let provider_target = env.ext.get::<State>().provider.target;
-    let mut push_texture = |slot: usize, id: Id| -> Result<(), u32> {
+    let bindings = d.frame.binding_cache.as_ref().unwrap();
+    for (slot, id) in hot.sampled_textures(bindings.mask) {
         let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
             return Err(INVALID);
         };
@@ -96,18 +109,8 @@ fn signature(
             .ok_or(INVALID)?
             .image;
         textures.push((slot, id, r.lod, image.id(), image.alpha_mode() as u8));
-        Ok(())
-    };
-    if let Some(id) = hot.texture {
-        push_texture(0, id)?;
-    }
-    for (i, id) in hot.shaders.textures.iter().enumerate() {
-        if let Some(id) = *id {
-            push_texture(i + 1, id)?;
-        }
     }
     // Local sampling proofs depend on which producers precede this draw.
-    let bindings = d.frame.binding_cache.as_ref().unwrap();
     let mut reads = SmallVec::with_capacity(bindings.samples.len() + 2);
     if let Some(c) = &bindings.output[1] {
         reads.push((
@@ -132,18 +135,19 @@ fn signature(
         bindings.output[1].is_some_and(|c| d.frame.core.damage.independent(&c)),
         bindings.output[2].is_some_and(|c| d.frame.core.damage.independent(&c)),
     ];
-    let mut state = hot.fingerprints;
-    state[13] = hot.shaders.vertex.map_or(0, |id| {
-        constant_key(env, Some(id), &hot.shaders.vertex_constants)
-    });
-    state[14] = hot.shaders.pixel.map_or(0, |id| {
-        constant_key(env, Some(id), &hot.shaders.pixel_constants)
-    });
-    if matches!(request.2, Mode::Up(_)) {
-        // UP ignores both bound buffers, including their offsets and strides.
-        state[10] = 0;
-        state[11] = 0;
-    }
+    // Fixed registers use the same effective draw identity as the fast path.
+    // The sampled resources are in textures. UP draws ignore both buffers.
+    let up = request.2.is_up();
+    let state = [
+        hot.fixed_draw_key(),
+        hot.fingerprint(7),
+        hot.fingerprint(8),
+        hot.fingerprint(9),
+        if up { 0 } else { hot.fingerprint(10) },
+        if up { 0 } else { hot.fingerprint(11) },
+        constant_key(env, &hot, Stage::Vertex),
+        constant_key(env, &hot, Stage::Pixel),
+    ];
     let signature = Signature {
         request,
         state,
@@ -199,23 +203,30 @@ fn probe_content_key(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32
     Some(acc)
 }
 
-fn fixed_bucket(d: &Device, request: (i32, u32, Mode)) -> Option<u128> {
-    if matches!(request.2, Mode::Indexed) {
+fn draw_bucket(d: &Device, request: (i32, u32, Mode)) -> Option<u128> {
+    if matches!(request.2, Mode::Indexed(_)) {
         return None;
     }
     let hot = d.hot.borrow();
-    if hot.shaders.vertex.is_some()
-        || hot.shaders.pixel.is_some()
-        || hot.shaders.textures.iter().any(Option::is_some)
-    {
-        return None;
+    if fast::eligible(&hot) && !request.2.indexed_up() {
+        return Some(hash((
+            request,
+            hot.fixed_draw_key(),
+            hot.texture.filter(|_| hot.stages().samples(0)),
+            d.depth_stencil,
+        )));
     }
-    Some(hash((
-        request,
-        hot.fixed.key(),
-        hot.texture,
-        d.depth_stencil,
-    )))
+    if request.2.is_up() {
+        return Some(hash((
+            request,
+            hot.fixed_draw_key(),
+            hot.fingerprint(7),
+            hot.shaders.vertex,
+            hot.shaders.pixel,
+            d.depth_stencil,
+        )));
+    }
+    None
 }
 
 fn unchanged(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32>) -> bool {
@@ -235,15 +246,54 @@ fn unchanged(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32>) -> bo
 pub(in crate::d3d9) fn indexed(
     env: &mut Env<'_>,
     pointer: u32,
-    request: (i32, u32, &[u32]),
+    request: (i32, u32, &buffers::Indices),
     build: impl FnOnce(&mut Env<'_>) -> Result<fixed::Draw, u32>,
 ) -> Outcome {
     draw(
         env,
         pointer,
-        (request.0, request.1, Mode::Indexed),
-        request.2,
+        (request.0, request.1, Mode::Indexed(request.2.first)),
+        Some(&request.2.bytes),
         None,
+        build,
+    )
+}
+
+pub(in crate::d3d9) fn indexed_up(
+    env: &mut Env<'_>,
+    pointer: u32,
+    request: (i32, u32, &buffers::Indices),
+    data: u32,
+    stride: u32,
+    build: impl FnOnce(&mut Env<'_>) -> Result<fixed::Draw, u32>,
+) -> Outcome {
+    let Some(up) = request
+        .2
+        .first
+        .checked_mul(stride)
+        .and_then(|offset| data.checked_add(offset))
+    else {
+        return match build(env) {
+            Ok(draw) => {
+                let owner = com(env)
+                    .identity::<Payload>(&env.sys.objects, pointer)
+                    .unwrap();
+                buffers::clear_up_bindings_of(env, owner, true);
+                record(env, owner, Operation::Draw(draw))
+            }
+            Err(code) => Outcome::Return(code),
+        };
+    };
+    draw(
+        env,
+        pointer,
+        (
+            request.0,
+            request.1,
+            Mode::IndexedUp(request.2.first, stride),
+        ),
+        Some(&request.2.bytes),
+        Some(up),
         build,
     )
 }
@@ -261,7 +311,7 @@ pub(in crate::d3d9) fn up(
         env,
         pointer,
         (kind, count, Mode::Up(stride)),
-        &[],
+        None,
         Some(data),
         build,
     )
@@ -279,7 +329,7 @@ pub(in crate::d3d9) fn bound(
         env,
         pointer,
         (kind, count, Mode::Bound(start)),
-        &[],
+        None,
         None,
         build,
     )
@@ -289,22 +339,29 @@ fn draw(
     env: &mut Env<'_>,
     pointer: u32,
     request: (i32, u32, Mode),
-    indices: &[u32],
+    indices: Option<&adv_device::gpu::IndexBytes>,
     up: Option<u32>,
     build: impl FnOnce(&mut Env<'_>) -> Result<fixed::Draw, u32>,
 ) -> Outcome {
-    let (owner, rests, try_fast) = match device_with_id(env, pointer) {
+    let clear_indexed = request.2.indexed_up();
+    let (owner, rests, can_reuse, try_fast) = match device_with_id(env, pointer) {
         Some((owner, d)) => {
             let rests = d.render_target.or(d.back_buffer).is_some_and(|target| {
                 d.frame.reuse.rests(target)
                     || (d.frame.reuse.has_resting_buckets(target)
-                        && fixed_bucket(d, request)
+                        && draw_bucket(d, request)
                             .is_some_and(|bucket| d.frame.reuse.rests_bucket(target, bucket)))
             });
-            let try_fast = rests || d.frame.reuse.disabled || d.frame.core.partial;
-            (Some(owner), rests, try_fast)
+            let can_reuse = !rests
+                && !d.needs_reset
+                && !d.frame.reuse.disabled
+                && !d.frame.core.partial
+                && d.frame.active.is_none();
+            let try_fast =
+                !clear_indexed && (rests || d.frame.reuse.disabled || d.frame.core.partial);
+            (Some(owner), rests, can_reuse, try_fast)
         }
-        None => (None, false, false),
+        None => (None, false, false, false),
     };
     if rests {
         env.ext.get_mut::<State>().frames.rested_draws += 1;
@@ -316,12 +373,12 @@ fn draw(
         && let Some((prepared, vertices)) = fast::capture(env, owner, input)
     {
         if up.is_some() {
-            buffers::clear_up_bindings_of(env, owner, false);
+            buffers::clear_up_bindings_of(env, owner, clear_indexed);
         }
         return append_owned(env, owner, prepared, Some(vertices));
     }
     let signed = match owner {
-        Some(owner) if !rests => signature(env, pointer, owner, request),
+        Some(owner) if can_reuse => signature(env, pointer, owner, request),
         _ => Err(INVALID),
     };
     let (signature, target) = match signed {
@@ -335,7 +392,7 @@ fn draw(
                             .unwrap()
                     });
                     if up.is_some() {
-                        buffers::clear_up_bindings_of(env, owner, false);
+                        buffers::clear_up_bindings_of(env, owner, clear_indexed);
                     }
                     if let Some(input) = fast_input {
                         if env.ext.get::<State>().gpu.is_none() {
@@ -359,10 +416,10 @@ fn draw(
         return Outcome::Return(INVALID);
     };
     let target_id = d.render_target.or(d.back_buffer).unwrap();
-    let bucket = fixed_bucket(d, request);
+    let bucket = draw_bucket(d, request);
     let (index_key, expected, cached) = d.frame.reuse.lookup(
         target_id,
-        |e| *e.signature == signature && *e.indices == *indices,
+        |e| *e.signature == signature && e.indices.as_ref() == indices,
         || hash((&signature, indices)),
         |e| e.index_key,
         |e| probe_content_key(env, &e.spans, up),
@@ -429,7 +486,7 @@ fn draw(
             signature: Arc::new(signature),
             index_key,
             content_key,
-            indices: indices.into(),
+            indices: indices.cloned(),
             prepared: Arc::new(prepared),
             spans: Arc::new(spans),
             saved: Default::default(),
@@ -445,19 +502,22 @@ fn draw(
             return Outcome::Return(INVALID);
         };
         let released = if up.is_some() {
-            buffers::clear_up_hot(&d.hot, false)
+            buffers::clear_up_hot(&d.hot, clear_indexed)
         } else {
             (None, None)
         };
-        d.frame.reuse.remember(
-            target_id,
-            index_key,
-            entry.content_key,
-            bucket,
-            expected,
-            origin.as_ref(),
-            entry.clone(),
-        );
+        // A whole-frame shortcut must not outlive the frame that proved it.
+        if !entry.prepared.skipped_placement {
+            d.frame.reuse.remember(
+                target_id,
+                index_key,
+                entry.content_key,
+                bucket,
+                expected,
+                origin.as_ref(),
+                entry.clone(),
+            );
+        }
         (released, d.frame.active.is_some())
     };
     buffers::release_up_bindings(env, released_up.0, released_up.1);
@@ -469,7 +529,7 @@ fn draw(
             append(
                 env,
                 owner,
-                &entry.prepared,
+                std::borrow::Cow::Borrowed(&entry.prepared),
                 Some(target),
                 Some(&entry),
                 None,
@@ -479,7 +539,7 @@ fn draw(
         append(
             env,
             owner,
-            &entry.prepared,
+            std::borrow::Cow::Borrowed(&entry.prepared),
             Some(target),
             Some(&entry),
             None,

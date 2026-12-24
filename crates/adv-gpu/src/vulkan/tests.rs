@@ -503,6 +503,33 @@ fn views_partial_clears_query_resets_and_resolves() {
     }
 }
 
+// spec: REPORT-FAIL-1 REPORT-FAIL-3
+#[test]
+fn allocation_failures_keep_the_vulkan_call_and_result_without_labels() {
+    for result in [
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ] {
+        let error = vk_error_at(result, "graphics pipeline: label");
+        assert!(matches!(error, Error::OutOfMemory(_)));
+        assert_eq!(
+            error.to_string(),
+            format!("GPU out of memory: Vulkan (graphics pipeline): {result:?}")
+        );
+    }
+    let host = gpu_allocator::AllocationError::Internal(
+        "Unexpected error in vkAllocateMemory: ERROR_OUT_OF_HOST_MEMORY".into(),
+    );
+    assert_eq!(
+        allocation_error(host, true, 64),
+        vk_error_at(vk::Result::ERROR_OUT_OF_HOST_MEMORY, "allocate memory")
+    );
+    assert_eq!(
+        allocation_error(gpu_allocator::AllocationError::OutOfMemory, false, 4194304).to_string(),
+        "GPU out of memory: image allocation: 4194304"
+    );
+}
+
 #[test]
 fn ring_reservations_retire_in_order_and_loss_is_sticky() {
     let (device, mut queue) = gpu!(Modern::empty());
@@ -529,7 +556,7 @@ fn ring_reservations_retire_in_order_and_loss_is_sticky() {
     let error = device
         .inner
         .0
-        .result::<()>(Err(vk::Result::ERROR_DEVICE_LOST))
+        .result::<()>("queue submit", Err(vk::Result::ERROR_DEVICE_LOST))
         .unwrap_err();
     assert!(matches!(error, Error::DeviceLost(_)));
     assert!(device.lost().is_some());
@@ -540,6 +567,7 @@ fn ring_reservations_retire_in_order_and_loss_is_sticky() {
     ));
 }
 
+// spec: GFX-CAP-4
 #[test]
 fn binding_tiers_render_identical_pixels() {
     let mut results = Vec::new();
@@ -549,7 +577,7 @@ fn binding_tiers_render_identical_pixels() {
         (Modern::BINDLESS | Modern::PUSH_DESCRIPTORS, Modern::empty()),
     ]
     .into_iter()
-    .flat_map(|(disable, tier)| (0..3).map(move |source_kind| (disable, tier, source_kind)))
+    .flat_map(|(disable, tier)| (0..4).map(move |source_kind| (disable, tier, source_kind)))
     {
         let (device, mut queue) = gpu!(disable);
         // Devices without a tier compare the tiers they have.
@@ -584,7 +612,19 @@ fn binding_tiers_render_identical_pixels() {
         .validate(&module)
         .unwrap();
         let spirv = naga::back::spv::write_vec(&module, &info, &Default::default(), None).unwrap();
-        let source = if source_kind == 0 {
+        let compact = source_kind == 3;
+        let vertex_base = if compact { VERTEX_BINDING_BASES[3] } else { 0 };
+        let source = if compact {
+            let mut module = module;
+            for (_, global) in module.global_variables.iter_mut() {
+                if let Some(binding) = &mut global.binding
+                    && binding.group == 3
+                {
+                    binding.binding += vertex_base;
+                }
+            }
+            Source::CompactIr(Box::new(module))
+        } else if source_kind == 0 {
             Source::Wgsl(wgsl)
         } else if source_kind == 1 {
             Source::Ir(Box::new(module))
@@ -628,7 +668,7 @@ fn binding_tiers_render_identical_pixels() {
                     stages: Stages::FRAGMENT,
                 },
                 Binding {
-                    slot: 0,
+                    slot: vertex_base,
                     kind: BindingKind::StorageBuffer { writable: false },
                     stages: Stages::VERTEX,
                 },
@@ -656,10 +696,44 @@ fn binding_tiers_render_identical_pixels() {
         let extra: Vec<_> = desc
             .bindings
             .iter()
-            .map(|b| Binding { slot: 1, ..*b })
+            .map(|b| Binding {
+                slot: b.slot + 1,
+                ..*b
+            })
             .collect();
         desc.bindings.extend(extra);
+        if tier == Modern::PUSH_DESCRIPTORS && source_kind == 0 {
+            // A regular layout with sixteen texture/sampler pairs and four buffers.
+            let mut wide = desc.clone();
+            for slot in 2..16 {
+                wide.bindings
+                    .extend(desc.bindings[1..=2].iter().map(|b| Binding { slot, ..*b }));
+            }
+            let compiled = device.create_render_pipeline(&wide, None).unwrap();
+            assert_eq!(
+                compiled.inner.compiled.classic,
+                wide.bindings.len() as u32 > device.inner.0.max_push_descriptors
+            );
+        }
+        if compact && tier != Modern::BINDLESS {
+            // Warm the same shader entries with a different descriptor order.
+            let mut wider = desc.clone();
+            wider.bindings.push(Binding {
+                slot: 2,
+                ..desc.bindings[0]
+            });
+            device.create_render_pipeline(&wider, None).unwrap();
+        }
         let pipeline = device.create_render_pipeline(&desc, None).unwrap();
+        if compact && tier != Modern::BINDLESS {
+            let descriptors = &pipeline.inner.compiled.descriptors;
+            assert!(
+                descriptors
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &(number, _))| number == i as u32)
+            );
+        }
         let duplicate = device.create_render_pipeline(&desc, None).unwrap();
         let mut disabled = desc.clone();
         disabled.colors[0].write_mask = 0;
@@ -781,13 +855,13 @@ fn binding_tiers_render_identical_pixels() {
             render.bind(0, Bind::Sampler(&sampler));
             render.bind(1, Bind::Sampler(&sampler));
             render.bind(
-                0,
+                vertex_base,
                 Bind::StorageBuffer(
                     positions.slice(storage_stride as u64..storage_stride as u64 + 24),
                 ),
             );
             render.bind(
-                1,
+                vertex_base + 1,
                 Bind::StorageBuffer(
                     positions.slice(storage_stride as u64..storage_stride as u64 + 24),
                 ),
@@ -1466,6 +1540,162 @@ fn bindless_128_sampled_images_use_cached_sets_with_128_push_constant_bytes() {
     }
 }
 
+// spec: GFX-CAP-4
+#[test]
+fn storage_aggregates_and_lanes_load_through_the_heap() {
+    let (device, mut queue) = gpu!(Modern::empty());
+    let source = "
+        struct Item { a: vec4<u32>, b: vec2<u32>, c: u32, d: array<u32, 5> }
+        @group(3) @binding(0) var<storage, read> items: array<Item>;
+        @group(3) @binding(1) var<storage, read_write> results: array<u32>;
+        fn whole(item: Item) -> u32 {
+            var sum = item.a.w + item.b.y + item.c;
+            for (var i = 0u; i < 5u; i++) { sum += item.d[i]; }
+            return sum;
+        }
+        @compute @workgroup_size(2) fn main(@builtin(local_invocation_id) id: vec3<u32>) {
+            let i = id.x;
+            results[i * 4u] = whole(items[i]);
+            results[i * 4u + 1u] = items[i].a.z;
+            results[i * 4u + 2u] = items[i].b[i];
+            let item = items[i];
+            results[i * 4u + 3u] = item.c;
+        }";
+    let shader = device
+        .create_shader(ShaderDesc {
+            source: Source::CompactIr(Box::new(naga::front::wgsl::parse_str(source).unwrap())),
+            identity: 117,
+            label: "storage loads",
+        })
+        .unwrap();
+    let pipeline = device
+        .create_compute_pipeline(
+            &ComputePipelineDesc {
+                entry: shader.entry("main", Stage::Compute).unwrap(),
+                bindings: [false, true]
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(writable, slot)| Binding {
+                        slot,
+                        kind: BindingKind::StorageBuffer { writable },
+                        stages: Stages::COMPUTE,
+                    })
+                    .collect(),
+                label: "storage loads",
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!device.caps().modern.contains(Modern::BINDLESS) || !pipeline.inner.compiled.classic);
+    let buffer = |usage, memory| {
+        device
+            .create_buffer(&BufferDesc {
+                size: 96,
+                usage,
+                memory,
+                label: "storage loads",
+            })
+            .unwrap()
+    };
+    // Each item spans twelve words, numbered in order.
+    let items = buffer(BufferUsage::STORAGE, Memory::Upload);
+    let words: Vec<u8> = (0..24u32).flat_map(u32::to_ne_bytes).collect();
+    // No submission reads the buffer yet.
+    let mapped = unsafe { &mut *items.mapped().unwrap().as_ptr() };
+    mapped[..96].copy_from_slice(&words);
+    let results = buffer(BufferUsage::STORAGE | BufferUsage::COPY_SRC, Memory::Device);
+    let output = readback(&device, 32);
+    let mut encoder = queue.encoder("storage loads");
+    let mut pass = encoder.compute_pass(&ComputePassDesc {
+        timestamps: None,
+        label: "storage loads",
+    });
+    pass.set_pipeline(&pipeline);
+    pass.bind(0, Bind::StorageBuffer(items.slice(0..96)));
+    pass.bind(1, Bind::StorageBuffer(results.slice(0..32)));
+    pass.dispatch(1, 1, 1);
+    drop(pass);
+    encoder.copy_buffer(results.slice(0..32), &output, 0);
+    finish(&mut queue, encoder);
+    let expected = [59u32, 2, 4, 6, 155, 14, 17, 18];
+    assert_eq!(bytes(&output), expected.map(u32::to_ne_bytes).concat());
+}
+
+// spec: GFX-CAP-4
+#[test]
+fn compact_storage_length_tracks_the_bound_slice() {
+    for (disable, component) in [
+        (Modern::empty(), false),
+        (Modern::empty(), true),
+        (Modern::BINDLESS, false),
+    ] {
+        let (device, mut queue) = gpu!(disable);
+        let store = if component {
+            "data[0].x = arrayLength(&data);"
+        } else {
+            "data[0] = vec2<u32>(arrayLength(&data), 0u);"
+        };
+        let module = naga::front::wgsl::parse_str(&format!(
+            "
+            @group(3) @binding(0) var<storage,read_write> data:array<vec2<u32>>;
+            @compute @workgroup_size(1) fn main() {{ {store} }}
+        "
+        ))
+        .unwrap();
+        let shader = device
+            .create_shader(ShaderDesc {
+                source: Source::CompactIr(Box::new(module)),
+                identity: 114,
+                label: "slice length",
+            })
+            .unwrap();
+        let pipeline = device
+            .create_compute_pipeline(
+                &ComputePipelineDesc {
+                    entry: shader.entry("main", Stage::Compute).unwrap(),
+                    bindings: vec![Binding {
+                        slot: 0,
+                        kind: BindingKind::StorageBuffer { writable: true },
+                        stages: Stages::COMPUTE,
+                    }],
+                    label: "slice length",
+                },
+                None,
+            )
+            .unwrap();
+        if device.caps().modern.contains(Modern::BINDLESS) {
+            assert_eq!(pipeline.inner.compiled.classic, component);
+        }
+        let offset = u64::from(device.caps().limits.storage_offset_alignment).max(8);
+        let buffer = device
+            .create_buffer(&BufferDesc {
+                size: offset + 64,
+                usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+                memory: Memory::Device,
+                label: "storage slices",
+            })
+            .unwrap();
+        let output = readback(&device, 8);
+        let mut encoder = queue.encoder("slice lengths");
+        for (i, size) in [8, 24].into_iter().enumerate() {
+            let mut pass = encoder.compute_pass(&ComputePassDesc {
+                timestamps: None,
+                label: "slice length",
+            });
+            pass.set_pipeline(&pipeline);
+            pass.bind(0, Bind::StorageBuffer(buffer.slice(offset..offset + size)));
+            pass.dispatch(1, 1, 1);
+            drop(pass);
+            encoder.copy_buffer(buffer.slice(offset..offset + 4), &output, 4 * i as u64);
+        }
+        finish(&mut queue, encoder);
+        assert_eq!(
+            bytes(&output),
+            [1u32.to_ne_bytes(), 3u32.to_ne_bytes()].concat()
+        );
+    }
+}
+
 #[test]
 fn bindless_storage_offsets_index_by_array_stride() {
     let (device, mut queue) = gpu!(Modern::empty());
@@ -1558,8 +1788,8 @@ fn storage_slice_struct_atomics_keep_dispatch_offsets() {
         let records = buffer(stride * 5, "atomic records");
         let output = buffer(64 * 4, "atomic returns");
         if device.caps().modern.contains(Modern::BINDLESS) {
-            assert_eq!(zero.inner.0.storage, Some(0));
-            assert!(records.inner.0.storage.unwrap() >= 1);
+            assert_eq!(zero.inner.0.storage.get().copied(), Some(0));
+            assert!(*records.inner.0.storage.get().unwrap() >= 1);
         }
         let bindings: Vec<_> = (0..2)
             .map(|slot| Binding {
@@ -1820,7 +2050,7 @@ fn startup_canaries_and_health_cache_round_trip() {
                     label: "first storage slot",
                 })
                 .unwrap();
-            assert_eq!(first.inner.0.storage, Some(0));
+            assert_eq!(first.inner.0.storage.get().copied(), Some(0));
             drop(first);
             queue.poll().unwrap();
         }
@@ -2321,4 +2551,203 @@ fn budgeted_reap_caps_per_poll_and_drains_all_on_wait_idle_and_trim() {
     assert_eq!(device.inner.0.retired.lock().unwrap().len(), total);
     queue.trim().unwrap();
     assert!(device.inner.0.retired.lock().unwrap().is_empty());
+}
+
+#[test]
+fn oom_reaps_completed_work_ahead_of_the_waiter() {
+    for disable in [Modern::empty(), Modern::TIMELINE_SEMAPHORES] {
+        let (device, mut queue) = gpu!(disable | Modern::BINDLESS);
+        let context = &device.inner.0;
+        // Hold the background waiter in the first callback so only the
+        // allocation path can observe completion of the second submission.
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        queue.on_complete(
+            Token(context.next.load(Ordering::Acquire)),
+            Box::new(move || {
+                started.send(()).unwrap();
+                let _ = paused.recv();
+            }),
+        );
+        let encoder = queue.encoder("pause waiter");
+        queue.submit(encoder).unwrap();
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        let encoder = queue.encoder("pending retirement");
+        drop(device.ring(1024).unwrap());
+        let token = queue.submit(encoder).unwrap();
+        unsafe { context.device.device_wait_idle().unwrap() };
+        assert!(context.completed.load(Ordering::Acquire) < token.0);
+        assert!(!context.retired.lock().unwrap().is_empty());
+
+        // gpu-allocator rejects requests larger than the heap before vkAllocateMemory.
+        let heaps = context.memory.memory_heaps_as_slice();
+        let size = heaps.iter().map(|h| h.size).max().unwrap() + 1;
+        let requirements = vk::MemoryRequirements::default()
+            .size(size)
+            .alignment(1)
+            .memory_type_bits(u32::MAX);
+        let result = context.allocate(requirements, Memory::Device, true, false, "over heap");
+        let detail = format!("buffer allocation: {size}");
+        assert_eq!(result.err(), Some(Error::OutOfMemory(Some(detail))));
+        assert_eq!(context.completed.load(Ordering::Acquire), token.0);
+        assert!(context.retired.lock().unwrap().is_empty());
+        drop(resume);
+    }
+}
+
+// spec: GFX-SAMPLER-4 GFX-REC-10
+#[test]
+fn optional_copy_descriptors_leave_room_for_required_storage() {
+    let (device, mut queue) = gpu!(Modern::empty());
+    let Some(heap) = &device.inner.0.heap else {
+        return;
+    };
+    let _first = device.ring(65536).unwrap();
+    let before = heap.used(3);
+    let extra = heap.counts[3].saturating_sub(1024) as usize;
+    let mut held = Vec::new();
+    for _ in 0..=extra {
+        let buffer = device
+            .create_buffer(&BufferDesc {
+                size: 8192,
+                usage: BufferUsage::COPY_SRC,
+                memory: Memory::Shared,
+                label: "optional upload",
+            })
+            .unwrap();
+        if !buffer.desc().usage.contains(BufferUsage::STORAGE)
+            || buffer.inner.0.try_storage_index(true).is_none()
+        {
+            break;
+        }
+        held.push(buffer);
+    }
+    assert_eq!(held.len(), extra);
+    assert_eq!(heap.used(3), before + extra);
+    let _ring = device.ring(65536).unwrap();
+    assert_eq!(heap.used(3), before + extra + 1);
+    drop(held);
+    queue.trim().unwrap();
+    assert_eq!(heap.used(3), before + 1);
+    let result = readback(&device, 8192);
+    assert_eq!(result.mapped_prefix(64).unwrap().len(), 64);
+    if extra > 0 {
+        assert!(result.inner.0.try_storage_index(true).is_some());
+    }
+}
+
+// spec: GFX-SAMPLER-4 GFX-REC-10
+#[test]
+fn shader_copies_move_the_same_bytes_as_native_ones() {
+    for disable in [Modern::empty(), Modern::all()] {
+        let (device, mut queue) = gpu!(disable);
+        let size = Extent {
+            width: 61,
+            height: 47,
+            depth_or_layers: 2,
+        };
+        let image = |view_formats| {
+            device
+                .create_image(&ImageDesc {
+                    dimension: Dimension::D2,
+                    size,
+                    format: Format::Bgra8Unorm,
+                    mips: 2,
+                    samples: 1,
+                    usage: Usage::COLOR | Usage::SAMPLED | Usage::COPY_SRC | Usage::COPY_DST,
+                    view_formats,
+                    label: "copied image",
+                })
+                .unwrap()
+        };
+        // Declared view formats keep the reference on native commands.
+        let (shaded, native) = (image(&[]), image(&[Format::Bgra8Srgb]));
+        let buffer = |memory| {
+            device
+                .create_buffer(&BufferDesc {
+                    size: 1 << 15,
+                    usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST | BufferUsage::STORAGE,
+                    memory,
+                    label: "copied bytes",
+                })
+                .unwrap()
+        };
+        let source = buffer(Memory::Upload);
+        // SAFETY: No submission uses the buffer yet.
+        for (i, byte) in unsafe { &mut *source.mapped().unwrap().as_ptr() }
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = (i * 7 + (i >> 8) * 13) as u8;
+        }
+        let results: Vec<_> = (0..3).map(|_| buffer(Memory::Readback)).collect();
+        // SAFETY: As above.
+        for result in &results {
+            unsafe { &mut *result.mapped().unwrap().as_ptr() }.fill(0xa5);
+        }
+        for (mip, whole) in [(0, (61, 47)), (1, (30, 23))] {
+            let at = |image, origin| ImageCopy {
+                image,
+                mip,
+                layer: 1,
+                origin,
+            };
+            let bytes_at = |buffer, offset, row_pitch| BufferCopy {
+                buffer,
+                offset,
+                row_pitch,
+                rows: 0,
+            };
+            let extent = |(width, height)| Extent {
+                width,
+                height,
+                depth_or_layers: 1,
+            };
+            let part = extent((17, 9));
+            let mut encoder = queue.encoder("shader copies");
+            for image in [&shaded, &native] {
+                for (from, to, size) in [
+                    (bytes_at(&source, 0, 0), (0, 0, 0), extent(whole)),
+                    (bytes_at(&source, 1028, 100), (5, 3, 0), part),
+                ] {
+                    if std::ptr::eq(image, &shaded) {
+                        assert!(encoder.inner.draw_texels(from, at(image, to), size));
+                    } else {
+                        encoder.copy_buffer_to_image(from, at(image, to), size);
+                    }
+                }
+            }
+            for (offset, pitch, origin, size) in [
+                (0, 0, (0, 0, 0), extent(whole)),
+                (16388, 100, (7, 2, 0), part),
+            ] {
+                let to = |result| bytes_at(result, offset, pitch);
+                assert!(
+                    encoder
+                        .inner
+                        .dispatch_texels(at(&shaded, origin), to(&results[0]), size)
+                );
+                encoder.copy_image_to_buffer(at(&native, origin), to(&results[1]), size);
+            }
+            // The native image receives what the pass drew.
+            encoder.copy_image(
+                at(&shaded, (0, 0, 0)),
+                at(&native, (0, 0, 0)),
+                extent(whole),
+            );
+            encoder.copy_image_to_buffer(
+                at(&native, (0, 0, 0)),
+                bytes_at(&results[2], 0, 0),
+                extent(whole),
+            );
+            finish(&mut queue, encoder);
+            assert!(bytes(&results[0]) == bytes(&results[1]), "mip {mip}");
+            let len = (whole.0 * whole.1 * 4) as usize;
+            assert!(
+                bytes(&results[2])[..len] == bytes(&results[0])[..len],
+                "mip {mip} image"
+            );
+            assert_ne!(bytes(&results[0])[..64], [0xa5; 64]);
+        }
+    }
 }

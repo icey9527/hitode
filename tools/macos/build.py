@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an ARM macOS runner with a pinned, decode-only static FFmpeg.
+"""Build a macOS runner with a pinned, decode-only static FFmpeg.
 
 With --ios or --android it builds only that FFmpeg for iPhone arm64 or Android
 arm64-v8a, for the mobile launchers.
@@ -102,8 +102,10 @@ def remap_flags() -> list[str]:
 
 def static_ffmpeg(jobs: int, mobile: str | None = None) -> tuple[Path, str, dict]:
     """The installed static FFmpeg prefix for macOS or `mobile`, built once per checkout."""
-    if mobile != 'android' and (platform.system() != 'Darwin' or platform.machine() != 'arm64'):
+    if mobile is None and (platform.system() != 'Darwin' or platform.machine() != 'arm64'):
         raise ValueError('this build targets ARM macOS')
+    if mobile == 'ios' and platform.system() != 'Darwin':
+        raise ValueError('the iOS build needs macOS')
     profile = json.loads(PROFILE.read_text())
     # Isolate Cargo's native dependency cache from dynamic development builds.
     config = configure(profile, Path('install'), mobile)

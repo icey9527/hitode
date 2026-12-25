@@ -1,5 +1,5 @@
 import { t } from "./i18n.svelte";
-import { tick, untrack } from "svelte";
+import { untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
@@ -49,9 +49,11 @@ import {
   type RecoveryAction,
 } from "./saves.svelte";
 import {
+  cloudSync,
   firstCompatMismatch,
   firstSyncConflict,
   getGameSyncInfo,
+  isCloudReportConfirmed,
   resolveSyncCompat as resolveSyncCompatApi,
   resolveSyncCompatCloud as resolveSyncCompatCloudApi,
   resolveSyncConflict as resolveSyncConflictApi,
@@ -461,8 +463,8 @@ export class LaunchFlow {
     if (!inTauri) {
       // Exercise the overlay on the mock scene only in the browser dev server.
       if (import.meta.env.DEV && game) {
-        // Finish mounting Launch before replacing it with the mock scene.
-        await tick();
+        // Stay on Launch about as long as a real start takes.
+        await new Promise((done) => setTimeout(done, 900));
         if (this.#alive && this.view === "prepare") nav.replace({ name: "game", gameId: id });
         return;
       }
@@ -532,9 +534,15 @@ export class LaunchFlow {
             this.#fail("failed", t("远端主程序版本与本机不同"));
             return;
           }
+          if (isCloudReportConfirmed(cloudReport)) {
+            cloudSync.markSynced(id);
+          } else {
+            void cloudSync.refreshPending();
+          }
         } catch (err) {
           if (!this.#alive || this.view !== "prepare") return;
           const msg = String(err);
+          cloudSync.markError(msg);
           if (isPersistentCloudSyncError(msg)) {
             this.recovery = "sync-error";
             this.installError = msg;
@@ -747,6 +755,7 @@ export class LaunchFlow {
         await network.resolveSaves(this.#gameId(), shown, resolution.choice === "keepLocal");
       } else if (this.#syncSource === "cloud") {
         await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
+        cloudSync.markSynced(this.#gameId());
       } else {
         await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
       }
@@ -781,6 +790,7 @@ export class LaunchFlow {
     try {
       if (this.#syncSource === "cloud") {
         await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
+        cloudSync.markSynced(this.#gameId());
       } else {
         await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
       }

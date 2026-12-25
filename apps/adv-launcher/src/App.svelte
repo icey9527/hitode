@@ -1,6 +1,5 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { t, locale } from "./lib/i18n.svelte";
   import { call, onHostEvent } from "./lib/bridge";
@@ -8,6 +7,7 @@
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
   import MemoryNotice from "./components/MemoryNotice.svelte";
+  import MetadataGuide from "./components/MetadataGuide.svelte";
   import UnsentNotice from "./components/UnsentNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
@@ -17,17 +17,21 @@
   import { androidStorage } from "./lib/android-access.svelte";
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
-  import { LibraryView } from "./lib/library.svelte";
+  import { LibraryView, library } from "./lib/library.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs } from "./lib/prefs.svelte";
+  import { cloudSync, startSyncCoordinator } from "./lib/save-sync.svelte";
+  import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
+  import { motionMs } from "./lib/reduced-motion";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
   import QuickControls from "./pages/QuickControls.svelte";
+  import SubtitleSettings from "./pages/SubtitleSettings.svelte";
   import GameSaves from "./pages/GameSaves.svelte";
   import GameStorage from "./pages/GameStorage.svelte";
   import GameRun from "./pages/GameRun.svelte";
@@ -47,6 +51,7 @@
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
   import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
+  import About from "./pages/About.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import Diagnostics from "./pages/Diagnostics.svelte";
   import Settings from "./pages/Settings.svelte";
@@ -61,7 +66,6 @@
   import PhoneScan from "./phone/Scan.svelte";
 
   let backupError = $state("");
-  const reducedMotion = new MediaQuery("(prefers-reduced-motion: reduce)");
   $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
@@ -72,14 +76,6 @@
       const enabled = nav.canGoBack && (platform === "android" || nav.route.name !== "game");
       void call("set_launcher_back", { enabled }, null).catch(console.error);
     }
-  });
-
-  let systemDark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
-  $effect(() => {
-    const query = matchMedia("(prefers-color-scheme: dark)");
-    const update = () => (systemDark = query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
   });
 
   const route = $derived(nav.route);
@@ -97,7 +93,7 @@
   $effect(() => {
     const root = document.documentElement;
     root.lang = locale() === "zh" ? "zh-CN" : locale();
-    root.dataset.theme = prefs.theme === "system" ? (systemDark ? "dark" : "light") : prefs.theme;
+    root.dataset.theme = theme.dark ? "dark" : "light";
     Object.assign(root.dataset, skinAttributes(appearance.skin, prefs.backdrop));
     root.dataset.accent = prefs.accent;
     root.dataset.screen = route.name;
@@ -144,14 +140,89 @@
   $effect(() => {
     void call("set_tracking", { enabled: prefs.trackPlayTime }, null).catch(console.error);
   });
+  $effect(() =>
+    startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch"),
+  );
 </script>
 
-{#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />{/if}
+{#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />
+{:else if route.name === "library" && !prefs.sourcesAsked && library.games.length}<MetadataGuide />{/if}
 {#if backupError}
-  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: reducedMotion.current ? 0 : 200 }}>
+  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
     <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
     <span class="backup-msg">{backupError}</span>
     <button type="button" class="quiet" onclick={() => (backupError = "")}>{t("关闭")}</button>
+  </div>
+{/if}
+{#if cloudSync.toast && route.name !== "game"}
+  {@const toast = cloudSync.toast}
+  <div
+    class="sync-toast"
+    role={toast.kind === "failed" || toast.kind === "conflict" ? "alert" : "status"}
+    transition:fly={{ y: 14, duration: motionMs("base") }}
+  >
+    <span
+      class="sync-toast-dot"
+      class:uploading={toast.kind === "uploading"}
+      class:ok={toast.kind === "succeeded"}
+      class:warn={toast.kind === "failed" && toast.reason !== "auth"}
+      class:danger={toast.kind === "conflict" || (toast.kind === "failed" && toast.reason === "auth")}
+      aria-hidden="true"
+    ></span>
+    <span class="sync-toast-msg ellipsis">
+      {#if toast.kind === "uploading"}
+        {t("正在上传存档…")}
+      {:else if toast.kind === "succeeded"}
+        {t("已同步到云端")}
+      {:else if toast.kind === "conflict"}
+        {t("检测到存档同步冲突")}
+      {:else}
+        {t("本机已保存，暂未上传")}
+      {/if}
+    </span>
+    {#if toast.kind === "failed" && toast.reason === "auth"}
+      <button
+        type="button"
+        class="quiet sync-toast-act"
+        onclick={() => {
+          cloudSync.dismissToast();
+          nav.go({ name: "save-sync" });
+        }}
+      >
+        {t("设置")}
+      </button>
+    {:else if toast.kind === "failed"}
+      <button
+        type="button"
+        class="quiet sync-toast-act"
+        disabled={cloudSync.retrying}
+        onclick={() => void cloudSync.retryPending(false, toast.gameId)}
+      >
+        {t("重试")}
+      </button>
+    {:else if toast.kind === "conflict"}
+      <button
+        type="button"
+        class="quiet sync-toast-act"
+        onclick={() => {
+          const id = toast.gameId;
+          cloudSync.dismissToast();
+          nav.go({ name: "game-saves", gameId: id });
+        }}
+      >
+        {t("处理")}
+      </button>
+    {/if}
+    {#if toast.kind === "failed" || toast.kind === "conflict"}
+      <button
+        type="button"
+        class="sync-toast-close"
+        aria-label={t("关闭")}
+        onclick={() => cloudSync.dismissToast()}
+      >
+        <Icon name="close" size={14} stroke={1.6} />
+      </button>
+    {/if}
   </div>
 {/if}
 
@@ -199,6 +270,8 @@
         <Network />
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "about"}
+        <About />
       {:else if route.name === "advanced"}
         <Advanced />
       {:else if route.name === "game-advanced"}
@@ -213,6 +286,8 @@
         <Gamepad />
       {:else if route.name === "radial"}
         <QuickControls />
+      {:else if route.name === "subtitles"}
+        <SubtitleSettings />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
       {:else if route.name === "screenshot-storage"}
@@ -279,6 +354,87 @@
     border-radius: 15px;
     display: inline-flex;
     align-items: center;
+  }
+  .sync-toast {
+    position: fixed;
+    z-index: 95;
+    bottom: calc(var(--safe-bottom) + 18px);
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: min(460px, calc(100vw - 32px));
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px 8px 14px;
+    border-radius: 99px;
+    background: var(--pop);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  .sync-toast-dot {
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--fg3);
+  }
+  .sync-toast-dot.uploading {
+    background: var(--accent);
+    animation: sync-pulse 1.1s ease-in-out infinite;
+  }
+  .sync-toast-dot.ok {
+    background: var(--ok);
+  }
+  .sync-toast-dot.warn {
+    background: var(--warn);
+  }
+  .sync-toast-dot.danger {
+    background: var(--danger);
+  }
+  @keyframes sync-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  .sync-toast-msg {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sync-toast-act {
+    flex: 0 0 auto;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 14px;
+    font-size: 12.5px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .sync-toast-close {
+    all: unset;
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--fg3);
+    cursor: pointer;
+  }
+  .sync-toast-close:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .sync-toast-close:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
   .shell {
     position: relative;

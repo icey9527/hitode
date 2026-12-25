@@ -143,6 +143,7 @@ pub(crate) fn finished(
     exit_code: Option<i32>,
     activity_lease: Option<crate::game_storage::Lease>,
 ) {
+    window.state::<crate::translation::Translations>().stop();
     let elapsed = started.elapsed();
     let played = match SCRIPT.lock().unwrap().take() {
         Some(script) => script.shown.map(|at| at.elapsed()),
@@ -220,8 +221,16 @@ pub(crate) fn finished(
             {
                 log::warn!("network: {error}");
             }
-            // Hold the Activity lease across local save settlement and temporary-set
-            // revert so a fast relaunch cannot race them, then release before sync.
+            // Hold the Activity lease across local save settlement, temporary-set
+            // revert, active-head capture, and durable Outbox enqueue so neither a
+            // rapid relaunch nor an abrupt app quit can race or drop pending uploads.
+            let cloud_queued = if save_mode != crate::saves::MergeMode::Disabled {
+                crate::sync_lan::capture_head_after_run(&app, &save_id);
+                crate::sync_lan::mark_all_peers_pending_for_game(&app, &save_id);
+                crate::sync_cloud::enqueue_after_game_exit(&app, &save_id)
+            } else {
+                None
+            };
             if let Some(copy) = &network_game
                 && save_mode != crate::saves::MergeMode::Disabled
             {
@@ -229,9 +238,21 @@ pub(crate) fn finished(
                 crate::network::saves::after_play(&app, copy, &save_id, lease.take(), quitting);
             }
             drop(lease.take());
-            if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
-                crate::sync_lan::push_after_game_exit(&app, &save_id);
-                crate::sync_cloud::push_after_game_exit(&app, &save_id);
+            if save_mode != crate::saves::MergeMode::Disabled {
+                if exit_code.is_some() {
+                    // Whole-app quit: LAN outbox is already persisted above; give
+                    // Cloud a bounded flush (persisting pending on timeout/error).
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, true, cloud_queued);
+                } else {
+                    // Normal game exit: push LAN in its own thread so sleeping peers never delay
+                    // WebDAV/S3 upload or post-exit feedback.
+                    let lan_app = app.clone();
+                    let lan_id = save_id.clone();
+                    std::thread::spawn(move || {
+                        crate::sync_lan::push_after_game_exit(&lan_app, &lan_id);
+                    });
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, false, cloud_queued);
+                }
             }
             if let Some(code) = exit_code {
                 let exit_app = app.clone();
@@ -500,6 +521,59 @@ impl Playback {
         options.font_smoothing = self.smoothing;
         Ok(options)
     }
+}
+
+/// Original readings stay in this game window. The presentation boundary
+/// carries no guest addresses, buffers, or references to the running game.
+pub(crate) fn subtitle_sink(window: WebviewWindow, subscription: u32) -> adv_shell::SubtitleSink {
+    #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reading {
+        source: String,
+        signature: String,
+        hook: bool,
+        manual: bool,
+        text: String,
+        settle_ms: u64,
+    }
+    #[derive(Clone, Serialize)]
+    struct Batch {
+        readings: Vec<Reading>,
+        skipping: bool,
+    }
+    let event = format!("game-subtitle-{subscription}");
+    Box::new(move |lines, skipping| {
+        let readings: Vec<_> = lines
+            .into_iter()
+            .map(|line| Reading {
+                signature: format!("{:016x}", line.signature),
+                source: if line.source == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "{} {}",
+                        line.engine.as_deref().unwrap_or("GDI"),
+                        line.source
+                    )
+                },
+                hook: line.engine.is_some(),
+                manual: line.engine.as_deref() == Some("H-Code"),
+                text: line.text,
+                settle_ms: line.settle_delay.as_millis() as u64,
+            })
+            .collect();
+        let _ = window.emit_to(window.label(), &event, Batch { readings, skipping });
+    })
+}
+
+pub(crate) async fn hook_changed(
+    result: std::sync::mpsc::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        result.recv().map_err(|_| "The game stopped".to_string())?
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Waits off the UI thread until the game's thread has changed the disc.

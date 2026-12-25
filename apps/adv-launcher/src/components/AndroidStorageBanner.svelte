@@ -1,6 +1,7 @@
 <script lang="ts">
   import { androidStorage } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { unfold } from "../lib/transitions";
   import { library } from "../lib/library.svelte";
 
   const blockedCount = $derived(
@@ -9,7 +10,7 @@
 </script>
 
 {#if blockedCount > 0}
-  <div class="banner" role="status">
+  <div class="banner" transition:unfold role="status">
     <span class="text">
       <b>{t("文件访问权限已关闭")}</b>
       <span>{t("{0} 个游戏无法读取", blockedCount)}</span>
@@ -26,7 +27,7 @@
     margin: 12px 20px 0;
     padding: 10px 12px;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+    background: rgb(var(--accent-rgb) / 14%);
     display: flex;
     align-items: center;
     gap: 12px;

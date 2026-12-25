@@ -90,6 +90,11 @@ impl ActiveContexts {
         }
     }
 
+    pub fn waiting(&self, ready: impl Fn(CtxId) -> bool) -> bool {
+        self.queue
+            .waiting(|slot| self.slots[slot as usize].is_some_and(&ready))
+    }
+
     pub fn pick(
         &mut self,
         after: &mut Option<u32>,
@@ -678,7 +683,8 @@ mod active_tests {
             finished_contexts: Vec::new(),
             peer_handoff: false,
             peer_woke: false,
-            queued_wake: false,
+            queued_wake: None,
+            yield_after_call: false,
             released_waits: 0,
             quantum_armed: true,
             rr_last: None,

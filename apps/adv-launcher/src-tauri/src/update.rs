@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LATEST: &str = "https://api.github.com/repos/icey9527/hitode/releases/latest";
-const RELEASES: &str = "https://github.com/icey9527/hitode/releases";
+const LATEST: &str = "https://api.github.com/repos/icey9527/hitode-ios15/releases/latest";
+const RELEASES: &str = "https://github.com/icey9527/hitode-ios15/releases";
 #[cfg(target_os = "macos")]
-const DOWNLOAD_PREFIX: &str = "https://github.com/icey9527/hitode/releases/download/";
+const DOWNLOAD_PREFIX: &str = "https://github.com/icey9527/hitode-ios15/releases/download/";
 #[cfg(target_os = "macos")]
 const SIGNATURE_DOMAIN: &str = "hitode-macos-update-v2";
 #[cfg(target_os = "macos")]

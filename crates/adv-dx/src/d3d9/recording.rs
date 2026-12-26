@@ -1404,6 +1404,20 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     else {
         unreachable!()
     };
+    {
+        // iOS 15.6 fork diag: rate-limited present heartbeat so a no-3D
+        // report can tell "never presented" from "presented blank".
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PRESENTS: AtomicU64 = AtomicU64::new(0);
+        let n = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 5 || n % 300 == 0 {
+            log::info!(
+                "d3d9 present #{n} surface={surface} copy={} gpu={}",
+                copy.is_some(),
+                env.ext.get::<State>().gpu.is_some()
+            );
+        }
+    }
     env.ext
         .get::<State>()
         .gpu

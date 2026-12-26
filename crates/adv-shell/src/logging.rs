@@ -1,4 +1,5 @@
 //! Process diagnostics are owned by the shell entry point, not the audio device.
+use std::io::Write;
 use std::sync::Mutex;
 
 struct ShellLogger {
@@ -20,8 +21,64 @@ pub(crate) fn init() {
 /// system log: bionic's syslog writes to logcat, and NSLog to iOS's unified
 /// log, which a sandboxed app's syslog never reaches. Call it first; an
 /// embedding host that has a logger keeps it.
+
+/// Persistent diagnostic log (iOS 15.6 fork): NSLog is unreachable from the
+/// sandbox, so mirror records to Documents/hitode-diag.log where they can be
+/// pulled over SSH after a crash. Truncated at launch when oversized.
+static DIAG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn diag_open() {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = std::path::Path::new(&home).join("Documents");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("hitode-diag.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        *DIAG_FILE.lock().unwrap() = Some(file);
+    }
+    diag_write(&format!("=== hitode diag start pid={} ===", std::process::id()));
+}
+
+fn diag_write(line: &str) {
+    if let Ok(mut guard) = DIAG_FILE.lock() {
+        if let Some(file) = guard.as_mut() {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(file, "[{secs}] {line}");
+            let _ = file.flush();
+        }
+    }
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".into());
+        let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            text.to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "<non-string payload>".into()
+        };
+        diag_write(&format!("PANIC thread={name} at {location}: {payload}"));
+        previous(info);
+    }));
+}
+
 #[cfg(mobile)]
 pub fn init_system_log() {
+    diag_open();
+    install_panic_hook();
     struct SystemLog;
     impl log::Log for SystemLog {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -33,6 +90,7 @@ pub fn init_system_log() {
                 return;
             }
             let text = format!("{}: {}", record.target(), record.args()).replace('\0', " ");
+            diag_write(&format!("{} {text}", record.level()));
             #[cfg(target_os = "ios")]
             {
                 use objc2_foundation::{NSString, ns_string};
